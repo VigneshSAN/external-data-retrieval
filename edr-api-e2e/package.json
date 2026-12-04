@@ -1,0 +1,25 @@
+{
+  "name": "@external-data-retrieval/edr-api-e2e",
+  "version": "0.0.1",
+  "private": true,
+  "nx": {
+    "implicitDependencies": [
+      "@external-data-retrieval/edr-api"
+    ],
+    "targets": {
+      "e2e": {
+        "command": "jest --passWithNoTests",
+        "outputs": [
+          "{projectRoot}/test-output/jest/coverage"
+        ],
+        "dependsOn": [
+          "@external-data-retrieval/edr-api:build",
+          "@external-data-retrieval/edr-api:serve"
+        ],
+        "options": {
+          "cwd": "edr-api-e2e"
+        }
+      }
+    }
+  }
+}
