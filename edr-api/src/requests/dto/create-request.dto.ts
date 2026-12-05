@@ -18,5 +18,5 @@ export class CreateRequestDto {
     @IsObject()
     @ValidateNested()
     @Type(() => RequestParameterDto)
-    parameter!: RequestParameterDto
-;}
+    parameters!: RequestParameterDto;
+}

@@ -7,6 +7,7 @@ export interface RetrievalRequest {
     }
     status: RequestStatus;
     createdAt: string;
+    result?: Record<string, unknown>
 }
 
 export type RequestStatus = 'PENDING' | 'RUNNING' | 'SUCCESS' | 'FAILED';
