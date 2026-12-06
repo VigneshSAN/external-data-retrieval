@@ -4,6 +4,14 @@
   "private": true,
   "nx": {
     "targets": {
+      "build-provider-lambda": {
+        "executor": "nx:run-commands",
+        "options": {
+          "cwd": "edr-api",
+          "command": "webpack-cli build --config webpack.provider.config.cjs"
+        },
+        "outputs": ["{workspaceRoot}/dist/provider-lambda"]
+      },
       "prune-lockfile": {
         "dependsOn": [
           "build"

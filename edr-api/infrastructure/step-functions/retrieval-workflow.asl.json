@@ -1,0 +1,375 @@
+
+{
+  "Comment": "AWS External Data Retrieval Service workflow",
+  "StartAt": "InitializeRetryCounter",
+  "States": {
+    "InitializeRetryCounter": {
+      "Type": "Pass",
+      "Result": {
+        "attempt": 1,
+        "maxAttempts": 3
+      },
+      "ResultPath": "$.retry",
+      "Next": "ValidateRequest"
+    },
+    "ValidateRequest": {
+      "Type": "Task",
+      "Resource": "arn:aws:states:::lambda:invoke",
+      "Parameters": {
+        "FunctionName": "${ValidateRequestFunctionArn}",
+        "Payload.$": "$"
+      },
+      "ResultPath": "$.validationResponse",
+      "Next": "CheckValidation",
+      "Catch": [
+        {
+          "ErrorEquals": [
+            "Lambda.ServiceException",
+            "Lambda.AWSLambdaException",
+            "Lambda.SdkClientException",
+            "States.Timeout",
+            "States.TaskFailed"
+          ],
+          "ResultPath": "$.validationTaskError",
+          "Next": "MarkFailed"
+        },
+        {
+          "ErrorEquals": ["States.ALL"],
+          "ResultPath": "$.validationTaskError",
+          "Next": "MarkFailed"
+        }
+      ]
+    },
+    "CheckValidation": {
+      "Type": "Choice",
+      "Choices": [
+        {
+          "Variable": "$.validationResponse.Payload.outcome",
+          "StringEquals": "VALID",
+          "Next": "AuthorizeRequest"
+        }
+      ],
+      "Default": "MarkFailed"
+    },
+    "AuthorizeRequest": {
+      "Type": "Task",
+      "Resource": "arn:aws:states:::lambda:invoke",
+      "Parameters": {
+        "FunctionName": "${AuthorizeRequestFunctionArn}",
+        "Payload.$": "$"
+      },
+      "ResultPath": "$.authorizationResponse",
+      "Next": "CheckAuthorization",
+      "Catch": [
+        {
+          "ErrorEquals": [
+            "Lambda.ServiceException",
+            "Lambda.AWSLambdaException",
+            "Lambda.SdkClientException",
+            "States.Timeout",
+            "States.TaskFailed"
+          ],
+          "ResultPath": "$.authorizationTaskError",
+          "Next": "MarkFailed"
+        },
+        {
+          "ErrorEquals": ["States.ALL"],
+          "ResultPath": "$.authorizationTaskError",
+          "Next": "MarkFailed"
+        }
+      ]
+    },
+    "CheckAuthorization": {
+      "Type": "Choice",
+      "Choices": [
+        {
+          "Variable": "$.authorizationResponse.Payload.outcome",
+          "StringEquals": "AUTHORIZED",
+          "Next": "InvokeProvider"
+        }
+      ],
+      "Default": "MarkFailed"
+    },
+    "InvokeProvider": {
+      "Type": "Task",
+      "Resource": "arn:aws:states:::lambda:invoke",
+      "Parameters": {
+        "FunctionName": "${InvokeProviderFunctionArn}",
+        "Payload.$": "$"
+      },
+      "ResultPath": "$.providerResponse",
+      "Next": "EvaluateProviderResponse",
+      "Catch": [
+        {
+          "ErrorEquals": [
+            "States.Timeout",
+            "States.TaskFailed",
+            "Lambda.ServiceException",
+            "Lambda.AWSLambdaException",
+            "Lambda.SdkClientException"
+          ],
+          "ResultPath": "$.providerTaskError",
+          "Next": "MarkFailed"
+        },
+        {
+          "ErrorEquals": ["States.ALL"],
+          "ResultPath": "$.providerTaskError",
+          "Next": "MarkFailed"
+        }
+      ]
+    },
+    "EvaluateProviderResponse": {
+      "Type": "Choice",
+      "Choices": [
+        {
+          "Variable": "$.providerResponse.Payload.outcome",
+          "StringEquals": "SUCCESS",
+          "Next": "NormalizeResult"
+        },
+        {
+          "Variable": "$.providerResponse.Payload.outcome",
+          "StringEquals": "RETRYABLE",
+          "Next": "CheckRetryLimit"
+        },
+        {
+          "Variable": "$.providerResponse.Payload.outcome",
+          "StringEquals": "FAILED",
+          "Next": "MarkFailed"
+        }
+      ],
+      "Default": "MarkFailed"
+    },
+    "CheckRetryLimit": {
+      "Type": "Choice",
+      "Choices": [
+        {
+          "Variable": "$.retry.attempt",
+          "NumericLessThanPath": "$.retry.maxAttempts",
+          "Next": "CheckRetryAfter"
+        }
+      ],
+      "Default": "CheckExhaustedErrorType"
+    },
+    "CheckExhaustedErrorType": {
+      "Type": "Choice",
+      "Choices": [
+        {
+          "Variable": "$.providerResponse.Payload.statusCode",
+          "NumericEquals": 429,
+          "Next": "SetRateLimitExhaustedError"
+        }
+      ],
+      "Default": "SetRetriesExhaustedError"
+    },
+    "SetRateLimitExhaustedError": {
+      "Type": "Pass",
+      "Result": {
+        "code": "PROVIDER_RATE_LIMIT_EXHAUSTED",
+        "message": "Provider rate limit retry limit reached.",
+        "statusCode": 429
+      },
+      "ResultPath": "$.workflowError",
+      "Next": "MarkFailed"
+    },
+    "SetRetriesExhaustedError": {
+      "Type": "Pass",
+      "Result": {
+        "code": "PROVIDER_RETRIES_EXHAUSTED",
+        "message": "Provider retry limit reached.",
+        "statusCode": 503
+      },
+      "ResultPath": "$.workflowError",
+      "Next": "MarkFailed"
+    },
+    "CheckRetryAfter": {
+      "Type": "Choice",
+      "Choices": [
+        {
+          "And": [
+            {
+              "Variable": "$.providerResponse.Payload.retryAfterSeconds",
+              "IsPresent": true
+            },
+            {
+              "Variable": "$.providerResponse.Payload.retryAfterSeconds",
+              "IsNumeric": true
+            },
+            {
+              "Variable": "$.providerResponse.Payload.retryAfterSeconds",
+              "NumericGreaterThan": 0
+            }
+          ],
+          "Next": "SetRetryAfterDelay"
+        }
+      ],
+      "Default": "CheckBackoffAttempt"
+    },
+    "SetRetryAfterDelay": {
+      "Type": "Pass",
+      "Parameters": {
+        "attempt.$": "States.MathAdd($.retry.attempt, 1)",
+        "maxAttempts.$": "$.retry.maxAttempts",
+        "delaySeconds.$": "$.providerResponse.Payload.retryAfterSeconds"
+      },
+      "ResultPath": "$.retry",
+      "Next": "WaitBeforeRetry"
+    },
+    "CheckBackoffAttempt": {
+      "Type": "Choice",
+      "Choices": [
+        {
+          "Variable": "$.retry.attempt",
+          "NumericEquals": 1,
+          "Next": "SetFirstBackoff"
+        }
+      ],
+      "Default": "SetSecondBackoff"
+    },
+    "SetFirstBackoff": {
+      "Type": "Pass",
+      "Parameters": {
+        "attempt.$": "States.MathAdd($.retry.attempt, 1)",
+        "maxAttempts.$": "$.retry.maxAttempts",
+        "delaySeconds": 1
+      },
+      "ResultPath": "$.retry",
+      "Next": "WaitBeforeRetry"
+    },
+    "SetSecondBackoff": {
+      "Type": "Pass",
+      "Parameters": {
+        "attempt.$": "States.MathAdd($.retry.attempt, 1)",
+        "maxAttempts.$": "$.retry.maxAttempts",
+        "delaySeconds": 2
+      },
+      "ResultPath": "$.retry",
+      "Next": "WaitBeforeRetry"
+    },
+    "WaitBeforeRetry": {
+      "Type": "Wait",
+      "SecondsPath": "$.retry.delaySeconds",
+      "Next": "InvokeProvider"
+    },
+    "NormalizeResult": {
+      "Type": "Task",
+      "Resource": "arn:aws:states:::lambda:invoke",
+      "Parameters": {
+        "FunctionName": "${NormalizeResultFunctionArn}",
+        "Payload.$": "$"
+      },
+      "ResultPath": "$.normalizedResult",
+      "Next": "StoreResult",
+      "Catch": [
+        {
+          "ErrorEquals": [
+            "Lambda.ServiceException",
+            "Lambda.AWSLambdaException",
+            "Lambda.SdkClientException",
+            "States.Timeout",
+            "States.TaskFailed"
+          ],
+          "ResultPath": "$.normalizationTaskError",
+          "Next": "MarkFailed"
+        },
+        {
+          "ErrorEquals": ["States.ALL"],
+          "ResultPath": "$.normalizationTaskError",
+          "Next": "MarkFailed"
+        }
+      ]
+    },
+    "StoreResult": {
+      "Type": "Task",
+      "Resource": "arn:aws:states:::lambda:invoke",
+      "Parameters": {
+        "FunctionName": "${StoreResultFunctionArn}",
+        "Payload.$": "$"
+      },
+      "ResultPath": "$.storageResponse",
+      "Next": "MarkSuccess",
+      "Catch": [
+        {
+          "ErrorEquals": [
+            "Lambda.ServiceException",
+            "Lambda.AWSLambdaException",
+            "Lambda.SdkClientException",
+            "States.Timeout",
+            "States.TaskFailed"
+          ],
+          "ResultPath": "$.storageTaskError",
+          "Next": "MarkFailed"
+        },
+        {
+          "ErrorEquals": ["States.ALL"],
+          "ResultPath": "$.storageTaskError",
+          "Next": "MarkFailed"
+        }
+      ]
+    },
+    "MarkSuccess": {
+      "Type": "Task",
+      "Resource": "arn:aws:states:::lambda:invoke",
+      "Parameters": {
+        "FunctionName": "${MarkRequestSucceededFunctionArn}",
+        "Payload.$": "$"
+      },
+      "End": true,
+      "Catch": [
+        {
+          "ErrorEquals": [
+            "Lambda.ServiceException",
+            "Lambda.AWSLambdaException",
+            "Lambda.SdkClientException",
+            "States.Timeout",
+            "States.TaskFailed"
+          ],
+          "ResultPath": "$.markSuccessTaskError",
+          "Next": "MarkFailed"
+        },
+        {
+          "ErrorEquals": ["States.ALL"],
+          "ResultPath": "$.markSuccessTaskError",
+          "Next": "MarkFailed"
+        }
+      ]
+    },
+    "MarkFailed": {
+      "Type": "Task",
+      "Resource": "arn:aws:states:::lambda:invoke",
+      "Parameters": {
+        "FunctionName": "${MarkRequestFailedFunctionArn}",
+        "Payload.$": "$"
+      },
+      "ResultPath": "$.failureResponse",
+      "Next": "WorkflowFailed",
+      "Catch": [
+        {
+          "ErrorEquals": [
+            "Lambda.ServiceException",
+            "Lambda.AWSLambdaException",
+            "Lambda.SdkClientException",
+            "States.Timeout",
+            "States.TaskFailed"
+          ],
+          "ResultPath": "$.failureHandlerError",
+          "Next": "FailureHandlerFailed"
+        },
+        {
+          "ErrorEquals": ["States.ALL"],
+          "ResultPath": "$.failureHandlerError",
+          "Next": "FailureHandlerFailed"
+        }
+      ]
+    },
+    "WorkflowFailed": {
+      "Type": "Fail",
+      "Error": "ExternalDataRetrievalFailed",
+      "Cause": "Request validation, authorization, or provider retrieval failed."
+    },
+    "FailureHandlerFailed": {
+      "Type": "Fail",
+      "Error": "FailureHandlerExecutionFailed",
+      "Cause": "The request failure handler could not update the request status."
+    }
+  }
+}
