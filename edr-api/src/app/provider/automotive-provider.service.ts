@@ -3,10 +3,10 @@ import { Injectable } from '@nestjs/common';
 export class ProviderError extends Error {
 
     constructor(message: string,
-        private readonly statusCode: number,
-        private readonly retryAfterSeconds?: number
+        public readonly statusCode: number,
+        public readonly retryAfterSeconds?: number
     ) {
-        super();
+        super(message);
         this.name = "ProviderError";
     }
 }
@@ -14,7 +14,7 @@ export class ProviderError extends Error {
 @Injectable()
 export class AutomotiveProviderService {
 
-    async retriveData(operation: string, vehicleId: string): Promise<Record<string, unknown>> {
+    async retrieveData(operation: string, vehicleId: string, signal?: AbortSignal): Promise<Record<string, unknown>> {
 
         if(vehicleId === "vehicle-invalid") {
             throw new ProviderError("Invalid Vehicle Identifier!", 400);
@@ -43,10 +43,31 @@ export class AutomotiveProviderService {
 
         // Simulate timeout
         if (vehicleId === 'vehicle-timeout') {
-            throw new ProviderError(
-                'Automotive provider request timed out',
-                504,
-            );
+            console.log('Simulating slow provider response...');
+
+            await new Promise<void>((resolve, reject) => {
+                const timeout = setTimeout(resolve, 5000);
+
+                signal?.addEventListener(
+                'abort',
+                () => {
+                    clearTimeout(timeout);
+                    console.log('Provider operation cancelled');
+                    reject(new ProviderError('Provider operation aborted', 504));
+                },
+                { once: true },
+                );
+            });
+
+            console.log('Provider response completed');
+
+            return {
+                vehicleId,
+                vehicleStatus: 'ACTIVE',
+                manufacturer: 'Example Motors',
+                model: 'EV-X1',
+                year: 2025,
+            };
         }
 
         // Successful fictional responses
