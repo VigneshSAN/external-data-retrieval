@@ -1,3 +1,4 @@
+
 import { DynamoDBStorageService } from '../requests/dynamodb-storage.service';
 import type { RetrievalRequest } from '../requests/interface/retrieval-request.interface';
 
@@ -21,11 +22,18 @@ export type WorkflowSupportResponse =
 const storage = new DynamoDBStorageService();
 
 function isRecord(value: unknown): value is Record<string, unknown> {
-  return typeof value === 'object' && value !== null && !Array.isArray(value);
+  return (
+    typeof value === 'object' &&
+    value !== null &&
+    !Array.isArray(value)
+  );
 }
 
 function requiredRequestId(input: Record<string, unknown>): string {
-  if (typeof input.requestId !== 'string' || !input.requestId.trim()) {
+  if (
+    typeof input.requestId !== 'string' ||
+    !input.requestId.trim()
+  ) {
     throw new Error('requestId is required');
   }
 
@@ -36,11 +44,16 @@ function getNormalizedResult(
   input: Record<string, unknown>,
 ): NormalizedResult {
   const resultEnvelope = input.normalizedResult;
-  if (!isRecord(resultEnvelope) || !isRecord(resultEnvelope.Payload)) {
+
+  if (
+    !isRecord(resultEnvelope) ||
+    !isRecord(resultEnvelope.Payload)
+  ) {
     throw new Error('normalizedResult.Payload must be an object');
   }
 
   const result = resultEnvelope.Payload;
+
   if (
     !isRecord(result.data) ||
     typeof result.retrievedAt !== 'string' ||
@@ -60,6 +73,7 @@ function getErrorDetails(
   input: Record<string, unknown>,
 ): NonNullable<RetrievalRequest['error']> {
   const workflowError = input.workflowError;
+
   if (isRecord(workflowError)) {
     const code =
       typeof workflowError.statusCode === 'number'
@@ -67,12 +81,14 @@ function getErrorDetails(
         : typeof workflowError.code === 'number'
           ? workflowError.code
           : 500;
+
     const message =
       typeof workflowError.message === 'string'
         ? workflowError.message
         : typeof workflowError.code === 'string'
           ? workflowError.code
           : 'Request processing failed';
+
     return { code, message };
   }
 
@@ -82,7 +98,10 @@ function getErrorDetails(
     'validationResponse',
   ]) {
     const response = input[responseName];
-    const payload = isRecord(response) ? response.Payload : undefined;
+    const payload = isRecord(response)
+      ? response.Payload
+      : undefined;
+
     if (!isRecord(payload)) {
       continue;
     }
@@ -90,7 +109,9 @@ function getErrorDetails(
     if (isRecord(payload.error)) {
       return {
         code:
-          typeof payload.error.code === 'number' ? payload.error.code : 500,
+          typeof payload.error.code === 'number'
+            ? payload.error.code
+            : 500,
         message:
           typeof payload.error.message === 'string'
             ? payload.error.message
@@ -102,12 +123,20 @@ function getErrorDetails(
       const message = payload.errors
         .filter(isRecord)
         .map((error) => {
-          const field = typeof error.field === 'string' ? error.field : 'request';
+          const field =
+            typeof error.field === 'string'
+              ? error.field
+              : 'request';
+
           const detail =
-            typeof error.message === 'string' ? error.message : 'is invalid';
+            typeof error.message === 'string'
+              ? error.message
+              : 'is invalid';
+
           return `${field}: ${detail}`;
         })
         .join('; ');
+
       return {
         code: 400,
         message: message || 'Request validation failed',
@@ -125,6 +154,7 @@ function getErrorDetails(
     'failureHandlerError',
   ]) {
     const taskError = input[errorName];
+
     if (isRecord(taskError)) {
       const message =
         typeof taskError.Cause === 'string'
@@ -132,11 +162,15 @@ function getErrorDetails(
           : typeof taskError.Error === 'string'
             ? taskError.Error
             : 'Request processing failed';
+
       return { code: 500, message };
     }
   }
 
-  return { code: 500, message: 'Request processing failed' };
+  return {
+    code: 500,
+    message: 'Request processing failed',
+  };
 }
 
 export async function handler(
@@ -149,11 +183,18 @@ export async function handler(
   switch (input.action) {
     case 'NORMALIZE': {
       const providerResponse = input.providerResponse;
+
       const providerPayload = isRecord(providerResponse)
         ? providerResponse.Payload
         : undefined;
-      if (!isRecord(providerPayload) || !isRecord(providerPayload.data)) {
-        throw new Error('providerResponse.Payload.data must be an object');
+
+      if (
+        !isRecord(providerPayload) ||
+        !isRecord(providerPayload.data)
+      ) {
+        throw new Error(
+          'providerResponse.Payload.data must be an object',
+        );
       }
 
       return {
@@ -162,23 +203,44 @@ export async function handler(
         source: 'automotive-data-center',
       };
     }
+
     case 'STORE_RESULT': {
       const requestId = requiredRequestId(input);
       const result = getNormalizedResult(input);
+
       await storage.storeResult(requestId, result);
+
       return { requestId, outcome: 'STORED' };
     }
+
     case 'MARK_SUCCESS': {
       const requestId = requiredRequestId(input);
-      await storage.markSuccess(requestId, new Date().toISOString());
+
+      await storage.markSuccess(
+        requestId,
+        new Date().toISOString(),
+      );
+
       return { requestId, status: 'SUCCESS' };
     }
+
     case 'MARK_FAILED': {
-      const requestId = requiredRequestId(input);
-      const error = getErrorDetails(input);
-      await storage.markFailed(requestId, error, new Date().toISOString());
+      const workflowInput = isRecord(input.workflowInput)
+        ? input.workflowInput
+        : input;
+
+      const requestId = requiredRequestId(workflowInput);
+      const error = getErrorDetails(workflowInput);
+
+      await storage.markFailed(
+        requestId,
+        error,
+        new Date().toISOString(),
+      );
+
       return { requestId, status: 'FAILED' };
     }
+
     default:
       throw new Error('Unsupported workflow support action');
   }

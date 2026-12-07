@@ -6,7 +6,7 @@ module.exports = {
   target: 'node',
   output: {
     path: join(__dirname, '../dist/authorization-lambda'),
-    filename: 'index.cjs',
+    filename: 'index.js',
     chunkFilename: '[name].cjs',
     library: { type: 'commonjs2' },
     clean: true,
@@ -17,7 +17,7 @@ module.exports = {
       compiler: 'tsc',
       main: './src/app/authorization/authorization.handler.ts',
       tsConfig: './tsconfig.app.json',
-      outputFileName: 'index.cjs',
+      outputFileName: 'index.js',
       externalDependencies: 'none',
       generatePackageJson: false,
       optimization: false,

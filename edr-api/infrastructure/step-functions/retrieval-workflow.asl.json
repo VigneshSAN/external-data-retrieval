@@ -367,22 +367,14 @@
       "Resource": "arn:aws:states:::lambda:invoke",
       "Parameters": {
         "FunctionName": "${WorkflowSupportFunctionArn}",
-        "Payload.$": "States.JsonMerge($, States.StringToJson(\"{\\\"action\\\":\\\"MARK_FAILED\\\"}\"), false)"
+        "Payload": {
+          "action": "MARK_FAILED",
+          "workflowInput.$": "$"
+        }
       },
       "ResultPath": "$.failureResponse",
       "Next": "WorkflowFailed",
       "Catch": [
-        {
-          "ErrorEquals": [
-            "Lambda.ServiceException",
-            "Lambda.AWSLambdaException",
-            "Lambda.SdkClientException",
-            "States.Timeout",
-            "States.TaskFailed"
-          ],
-          "ResultPath": "$.failureHandlerError",
-          "Next": "FailureHandlerFailed"
-        },
         {
           "ErrorEquals": ["States.ALL"],
           "ResultPath": "$.failureHandlerError",
