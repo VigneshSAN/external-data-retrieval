@@ -8,17 +8,17 @@ describe('authorization handler', () => {
     'get-vehicle-status',
     'get-service-history',
     'get-recall-data',
-  ])('authorizes operation %s', (operation) => {
-    expect(
+  ])('authorizes operation %s', async (operation) => {
+    await expect(
       handler({ service: validService, operation }),
-    ).toEqual({ outcome: 'AUTHORIZED' });
+    ).resolves.toEqual({ outcome: 'AUTHORIZED' });
   });
 
   it.each([
     ['unsupported service', { service: 'unknown-service', operation: 'get-vehicle-status' }],
     ['unsupported operation', { service: validService, operation: 'unknown-operation' }],
-  ])('denies %s', (_description, input) => {
-    expect(handler(input)).toEqual({
+  ])('denies %s', async (_description, input) => {
+    await expect(handler(input)).resolves.toEqual({
       outcome: 'DENIED',
       error: {
         code: 403,
@@ -30,8 +30,8 @@ describe('authorization handler', () => {
   it.each([
     ['missing service', { operation: 'get-vehicle-status' }],
     ['missing operation', { service: validService }],
-  ])('safely denies %s', (_description, input) => {
-    expect(handler(input)).toEqual({
+  ])('safely denies %s', async (_description, input) => {
+    await expect(handler(input)).resolves.toEqual({
       outcome: 'DENIED',
       error: { code: 403, message: 'Invalid authorization request' },
     });
@@ -44,8 +44,8 @@ describe('authorization handler', () => {
     ['number', 42],
     ['undefined', undefined],
     ['wrong field types', { service: 42, operation: false }],
-  ])('safely denies malformed %s input', (_description, input) => {
-    expect(handler(input)).toEqual({
+  ])('safely denies malformed %s input', async (_description, input) => {
+    await expect(handler(input)).resolves.toEqual({
       outcome: 'DENIED',
       error: { code: 403, message: 'Invalid authorization request' },
     });

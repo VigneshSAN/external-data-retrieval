@@ -42,6 +42,7 @@ describe('DynamoDBStorageService', () => {
       expect(command.input).toMatchObject({
         TableName: 'edr-requests-test',
         Item: request,
+        ConditionExpression: 'attribute_not_exists(#requestId)',
       });
     }
   });
@@ -76,6 +77,7 @@ describe('DynamoDBStorageService', () => {
       source: 'automotive-data-center',
     };
 
+    await storage.markRunning('request-1');
     await storage.updateAttempts('request-1', 2);
     await storage.storeResult('request-1', result);
     await storage.markSuccess('request-1', '2026-01-01T00:01:00.000Z');
@@ -85,8 +87,8 @@ describe('DynamoDBStorageService', () => {
       '2026-01-01T00:02:00.000Z',
     );
 
-    expect(send).toHaveBeenCalledTimes(4);
-    const commands = send.mock.calls.map(([command]) => command);
+    expect(send).toHaveBeenCalledTimes(5);
+    const commands: unknown[] = send.mock.calls.map(([command]) => command);
     expect(commands.every((command) => command instanceof UpdateCommand)).toBe(
       true,
     );
@@ -94,18 +96,28 @@ describe('DynamoDBStorageService', () => {
       (command): command is UpdateCommand => command instanceof UpdateCommand,
     );
     expect(updateCommands.map(({ input }) => input.UpdateExpression)).toEqual([
+      'SET #status = :running',
       'SET #attempts = :attempts',
       'SET #result = :result',
       'SET #status = :status, #completedAt = :completedAt',
       'SET #status = :status, #error = :error, #completedAt = :completedAt',
     ]);
+    expect(updateCommands[0].input.ConditionExpression).toBe('#status = :pending');
+    expect(updateCommands[0].input.ExpressionAttributeValues).toMatchObject({
+      ':pending': 'PENDING',
+      ':running': 'RUNNING',
+    });
     expect(updateCommands[1].input.ExpressionAttributeValues).toMatchObject({
-      ':result': result,
+      ':attempts': 2,
+      ':running': 'RUNNING',
     });
     expect(updateCommands[2].input.ExpressionAttributeValues).toMatchObject({
-      ':status': 'SUCCESS',
+      ':result': result,
     });
     expect(updateCommands[3].input.ExpressionAttributeValues).toMatchObject({
+      ':status': 'SUCCESS',
+    });
+    expect(updateCommands[4].input.ExpressionAttributeValues).toMatchObject({
       ':status': 'FAILED',
       ':error': { code: 503, message: 'Provider failed' },
     });

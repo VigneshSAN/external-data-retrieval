@@ -2,6 +2,7 @@ import {
     ConflictException,
     Injectable,
     InternalServerErrorException,
+    Logger,
     NotFoundException,
     ServiceUnavailableException,
 } from '@nestjs/common';
@@ -13,6 +14,7 @@ import { DynamoDBStorageService } from './dynamodb-storage.service';
 
 @Injectable()
 export class RequestsService {
+    private readonly logger = new Logger(RequestsService.name);
     private readonly stepFunctions = new SFNClient({});
 
     constructor(private readonly storage: DynamoDBStorageService) {}
@@ -32,17 +34,28 @@ export class RequestsService {
             attempts: 0
         }
 
-        await this.storage.createRequest(request);
+        try {
+            await this.storage.createRequest(request);
+        } catch (error) {
+            this.logger.error(`Could not persist request ${requestId}`, error instanceof Error ? error.stack : String(error));
+            throw new ServiceUnavailableException('Unable to persist request');
+        }
 
         try {
             await this.startWorkflow(request);
         } catch (error) {
+            if (error instanceof Error && error.name === 'ExecutionAlreadyExists') {
+                this.logger.warn(`Workflow execution already exists for request ${requestId}`);
+                return {
+                    requestId,
+                    status: request.status,
+                    message: 'Request accepted for processing'
+                };
+            }
+            this.logger.error(`Could not start workflow for request ${requestId}`, error instanceof Error ? error.stack : String(error));
             const failure = {
                 code: 500,
-                message:
-                    error instanceof Error
-                        ? `Workflow execution could not be started: ${error.message}`
-                        : 'Workflow execution could not be started',
+                message: 'Workflow execution could not be started',
             };
 
             try {
@@ -50,8 +63,25 @@ export class RequestsService {
                     requestId,
                     failure,
                     new Date().toISOString(),
+                    true,
                 );
-            } catch {
+            } catch (updateError) {
+                if (updateError instanceof Error && updateError.name === 'ConditionalCheckFailedException') {
+                    try {
+                        const current = await this.storage.getRequest(requestId);
+                        if (current && current.status !== 'PENDING') {
+                            this.logger.warn(`Workflow already progressed for request ${requestId}`);
+                            return {
+                                requestId,
+                                status: request.status,
+                                message: 'Request accepted for processing'
+                            };
+                        }
+                    } catch (readError) {
+                        this.logger.error(`Could not read request ${requestId} after startup failure`, readError instanceof Error ? readError.stack : String(readError));
+                    }
+                }
+                this.logger.error(`Could not mark request ${requestId} failed after startup failure`, updateError instanceof Error ? updateError.stack : String(updateError));
                 throw new InternalServerErrorException(
                     'Workflow execution failed to start and the request failure status could not be saved',
                 );
@@ -78,6 +108,7 @@ export class RequestsService {
         await this.stepFunctions.send(
             new StartExecutionCommand({
                 stateMachineArn,
+                name: request.requestId,
                 input: JSON.stringify({
                     requestId: request.requestId,
                     service: request.service,
@@ -90,7 +121,7 @@ export class RequestsService {
 
     // getting the request by ID
     async getRequestById(requestId: string) {
-        const request = await this.storage.getRequest(requestId);
+        const request = await this.readRequest(requestId);
 
         if(!request) {
             throw new NotFoundException(`Request with ID ${requestId} not found`);
@@ -101,7 +132,7 @@ export class RequestsService {
 
     // Getting the result of the request
     async getRequestResult(requestId: string) {
-        const request = await this.storage.getRequest(requestId);
+        const request = await this.readRequest(requestId);
 
         if (!request) {
             throw new NotFoundException(
@@ -124,4 +155,12 @@ export class RequestsService {
         };
     }
 
+    private async readRequest(requestId: string): Promise<RetrievalRequest | undefined> {
+        try {
+            return await this.storage.getRequest(requestId);
+        } catch (error) {
+            this.logger.error(`Could not read request ${requestId}`, error instanceof Error ? error.stack : String(error));
+            throw new ServiceUnavailableException('Unable to retrieve request');
+        }
+    }
 }

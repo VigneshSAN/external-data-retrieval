@@ -7,6 +7,61 @@ describe('workflow support handler', () => {
     jest.restoreAllMocks();
   });
 
+  it('marks a request as running when the workflow starts', async () => {
+    const markRunning = jest.spyOn(DynamoDBStorageService.prototype, 'markRunning')
+      .mockResolvedValue(undefined);
+    await expect(handler({ action: 'MARK_RUNNING', requestId: 'request-1' }))
+      .resolves.toEqual({ requestId: 'request-1', status: 'RUNNING' });
+    expect(markRunning).toHaveBeenCalledWith('request-1');
+  });
+
+  it('records each provider attempt and rejects invalid counters', async () => {
+    const updateAttempts = jest.spyOn(DynamoDBStorageService.prototype, 'updateAttempts')
+      .mockResolvedValue(undefined);
+    await expect(handler({ action: 'UPDATE_ATTEMPTS', requestId: 'request-1', attempts: 2 }))
+      .resolves.toEqual({ requestId: 'request-1', attempts: 2 });
+    expect(updateAttempts).toHaveBeenCalledWith('request-1', 2);
+    await expect(handler({ action: 'UPDATE_ATTEMPTS', requestId: 'request-1', attempts: 0 }))
+      .rejects.toThrow('attempts must be a positive integer');
+  });
+
+  it('records malformed authorization responses as failures', async () => {
+    const markFailed = jest.spyOn(DynamoDBStorageService.prototype, 'markFailed')
+      .mockResolvedValue(undefined);
+    await handler({
+      action: 'MARK_FAILED',
+      workflowInput: {
+        requestId: 'request-1',
+        validationResponse: { Payload: { outcome: 'VALID' } },
+        authorizationResponse: { Payload: null },
+      },
+    });
+    expect(markFailed).toHaveBeenCalledWith(
+      'request-1',
+      { code: 500, message: 'Invalid authorizationResponse payload' },
+      expect.any(String),
+    );
+  });
+
+  it('preserves provider failure details from the workflow input', async () => {
+    const markFailed = jest.spyOn(DynamoDBStorageService.prototype, 'markFailed')
+      .mockResolvedValue(undefined);
+    await handler({
+      action: 'MARK_FAILED',
+      workflowInput: {
+        requestId: 'request-1',
+        providerResponse: {
+          Payload: { outcome: 'FAILED', error: { code: 403, message: 'Provider denied access' } },
+        },
+      },
+    });
+    expect(markFailed).toHaveBeenCalledWith(
+      'request-1',
+      { code: 403, message: 'Provider denied access' },
+      expect.any(String),
+    );
+  });
+
   it('normalizes provider data into the workflow result shape', async () => {
     const data = { vehicleId: 'vehicle-1', vehicleStatus: 'ACTIVE' };
 

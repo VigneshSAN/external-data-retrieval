@@ -31,7 +31,7 @@ function isAuthorizationWorkflowInput(
   return typeof input === 'object' && input !== null && !Array.isArray(input);
 }
 
-export function handler(input: unknown): AuthorizationResponse {
+export async function handler(input: unknown): Promise<AuthorizationResponse> {
   if (!isAuthorizationWorkflowInput(input)) {
     return {
       outcome: 'DENIED',

@@ -16,6 +16,8 @@ export interface NormalizedResult extends Record<string, unknown> {
 export type WorkflowSupportResponse =
   | NormalizedResult
   | { requestId: string; outcome: 'STORED' }
+  | { requestId: string; status: 'RUNNING' }
+  | { requestId: string; attempts: number }
   | { requestId: string; status: 'SUCCESS' }
   | { requestId: string; status: 'FAILED' };
 
@@ -145,6 +147,8 @@ function getErrorDetails(
   }
 
   for (const errorName of [
+    'markRunningTaskError',
+    'updateAttemptsTaskError',
     'validationTaskError',
     'authorizationTaskError',
     'providerTaskError',
@@ -167,6 +171,20 @@ function getErrorDetails(
     }
   }
 
+  for (const responseName of [
+    'providerResponse',
+    'authorizationResponse',
+    'validationResponse',
+  ]) {
+    if (responseName in input) {
+      const response = input[responseName];
+      if (!isRecord(response) || !isRecord(response.Payload) ||
+          typeof response.Payload.outcome !== 'string') {
+        return { code: 500, message: `Invalid ${responseName} payload` };
+      }
+    }
+  }
+
   return {
     code: 500,
     message: 'Request processing failed',
@@ -181,6 +199,22 @@ export async function handler(
   }
 
   switch (input.action) {
+    case 'MARK_RUNNING': {
+      const requestId = requiredRequestId(input);
+      await storage.markRunning(requestId);
+      return { requestId, status: 'RUNNING' };
+    }
+
+    case 'UPDATE_ATTEMPTS': {
+      const requestId = requiredRequestId(input);
+      const attempts = input.attempts;
+      if (typeof attempts !== 'number' || !Number.isSafeInteger(attempts) || attempts < 1) {
+        throw new Error('attempts must be a positive integer');
+      }
+      await storage.updateAttempts(requestId, attempts);
+      return { requestId, attempts };
+    }
+
     case 'NORMALIZE': {
       const providerResponse = input.providerResponse;
 

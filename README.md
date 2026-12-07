@@ -80,7 +80,6 @@ ARN as `api_lambda_execution_role_arn`. That role trusts the Lambda service;
 it is not automatically used by the local API. Use a local AWS identity with
 equivalent permissions, or configure an appropriate trusted role for the
 chosen API hosting environment. Terraform does not configure an API host.
-Live AWS deployment has not been performed or verified.
 
 ## API
 
@@ -109,7 +108,10 @@ Example response (`202 Accepted`):
 
 Invalid DTO input returns `400`; a missing or incorrect API key returns `401`.
 If starting the workflow fails, the API attempts to mark the record `FAILED`
-and returns `503` (or `500` if the failure status cannot be saved).
+and returns `503` (or `500` if the failure status cannot be saved). The
+execution name is the request ID, so retries of the same Step Functions start
+cannot launch a second execution for that request. Separate POSTs still create
+distinct requests; the API does not provide client-supplied idempotency keys.
 
 ### Poll status
 
@@ -186,15 +188,24 @@ The [ASL definition](edr-api/infrastructure/step-functions/retrieval-workflow.as
 initializes an attempt counter, invokes validation and authorization, and
 then invokes the provider. On success, Workflow Support normalizes to
 `{ data, retrievedAt, source: 'automotive-data-center' }`, stores the result,
-and marks the record `SUCCESS`. Failures are sent to Workflow Support to mark
+and marks the record `SUCCESS`. The workflow marks the request `RUNNING` before validation, and persists the
+attempt number immediately before each provider invocation. Failures are sent to Workflow Support to mark
 the record `FAILED` with available error details.
 
 Retryable provider responses (timeouts, `429`, and `5xx`) and selected provider
 task errors use a maximum of **three total attempts**. A positive provider
 `retryAfterSeconds` is used when present; otherwise the delays are one and two
 seconds. Validation and authorization failures are not retried. The retry
-counter is workflow state; the API record's `attempts` field is not updated by
-the current workflow.
+counter is workflow state and is also recorded on the request. Validation and
+authorization failures occur before the first provider attempt and have
+`attempts: 0`.
+
+The API conditionally marks a `PENDING` request failed if starting an execution
+fails. If the workflow has already advanced, it does not overwrite that status.
+If AWS accepted a start but its response was lost before the workflow marks the
+request `RUNNING`, the API can instead mark it failed and the workflow will
+stop at its conditional `RUNNING` update. Reconciliation is required to resolve
+such ambiguous starts without risking a false failure.
 
 ## Build and test
 
@@ -242,9 +253,15 @@ state machine ARN, and an API Lambda execution role. Configure the API's
 environment from the outputs and provide suitable DynamoDB and Step Functions
 permissions to wherever the API runs.
 
+After changing the workflow or a Lambda, rebuild the Lambda bundles, review and
+apply a fresh Terraform plan, and restart or redeploy the API. Updating source
+files alone does not update the deployed state machine or Lambda code. Previously
+failed executions and their request records are not automatically repaired;
+submit a new request after deployment or reconcile old records separately.
+
 ## Known limitations
 
-- AWS deployment has not been performed or verified end-to-end.
+- End-to-end behavior depends on deploying the current API, Lambdas and workflow.
 - Terraform does **not** deploy the NestJS API. The repository currently has a
   server bootstrap, not a Lambda-compatible API handler; an API hosting and
   integration setup is required separately. The Terraform API role trusts Lambda.
@@ -252,5 +269,6 @@ permissions to wherever the API runs.
 - If the workflow's failure handler cannot update DynamoDB, a request may remain
   in its previous status. API start failures also cannot be marked failed if
   the DynamoDB update fails.
-- `RUNNING` is defined as a request status but is not set by the current
-  workflow; `attempts` remains at its initial value.
+- Unexpected uncatchable workflow errors, or a failure handler unable to write
+  DynamoDB, can leave a request in a nonterminal status. Operational monitoring
+  and reconciliation are needed to recover these cases.

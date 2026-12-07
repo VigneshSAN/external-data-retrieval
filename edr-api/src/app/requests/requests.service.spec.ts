@@ -1,5 +1,6 @@
 import {
   ConflictException,
+  InternalServerErrorException,
   NotFoundException,
   ServiceUnavailableException,
 } from '@nestjs/common';
@@ -72,6 +73,7 @@ describe('RequestsService', () => {
       expect(command.input.stateMachineArn).toBe(
         process.env.EDR_STATE_MACHINE_ARN,
       );
+      expect(command.input.name).toBe(savedRequest.requestId);
       expect(command.input.input).toBe(
         JSON.stringify({
           requestId: savedRequest.requestId,
@@ -99,7 +101,7 @@ describe('RequestsService', () => {
       .mockResolvedValue(undefined);
     jest
       .spyOn(SFNClient.prototype, 'send')
-      .mockRejectedValue(new Error('Step Functions unavailable'));
+      .mockImplementation(() => { throw new Error('Step Functions unavailable'); });
 
     await expect(
       service.createRequest({
@@ -114,11 +116,70 @@ describe('RequestsService', () => {
       savedRequest.requestId,
       {
         code: 500,
-        message:
-          'Workflow execution could not be started: Step Functions unavailable',
+        message: 'Workflow execution could not be started',
       },
       expect.any(String),
+      true,
     );
+  });
+
+  it('does not start a workflow when persistence fails', async () => {
+    const { service, storage } = createService();
+    jest.spyOn(storage, 'createRequest').mockRejectedValue(new Error('DynamoDB unavailable'));
+    const send = jest.spyOn(SFNClient.prototype, 'send');
+
+    await expect(service.createRequest({
+      service: 'automotive-data-center',
+      operation: 'get-vehicle-status',
+      parameters: { vehicleId: 'vehicle-1' },
+    })).rejects.toBeInstanceOf(ServiceUnavailableException);
+    expect(send).not.toHaveBeenCalled();
+  });
+
+  it('reports an error when startup fails and the failure cannot be saved', async () => {
+    const { service, storage } = createService();
+    jest.spyOn(storage, 'createRequest').mockResolvedValue(undefined);
+    jest.spyOn(storage, 'markFailed').mockRejectedValue(new Error('DynamoDB unavailable'));
+    jest.spyOn(SFNClient.prototype, 'send').mockImplementation(() => { throw new Error('start failed'); });
+
+    await expect(service.createRequest({
+      service: 'automotive-data-center',
+      operation: 'get-vehicle-status',
+      parameters: { vehicleId: 'vehicle-1' },
+    })).rejects.toBeInstanceOf(InternalServerErrorException);
+  });
+
+  it('does not mark an already existing execution failed', async () => {
+    const { service, storage } = createService();
+    jest.spyOn(storage, 'createRequest').mockResolvedValue(undefined);
+    const markFailed = jest.spyOn(storage, 'markFailed');
+    const error = new Error('Already exists');
+    error.name = 'ExecutionAlreadyExists';
+    const send = jest.spyOn(SFNClient.prototype, 'send').mockImplementation(() => { throw error; });
+
+    await expect(service.createRequest({
+      service: 'automotive-data-center',
+      operation: 'get-vehicle-status',
+      parameters: { vehicleId: 'vehicle-1' },
+    })).resolves.toMatchObject({ status: 'PENDING' });
+    expect(send).toHaveBeenCalledTimes(1);
+    expect(markFailed).not.toHaveBeenCalled();
+  });
+
+  it('preserves a workflow that progressed while the start response failed', async () => {
+    const { service, storage } = createService();
+    jest.spyOn(storage, 'createRequest').mockResolvedValue(undefined);
+    const conditionalError = new Error('status changed');
+    conditionalError.name = 'ConditionalCheckFailedException';
+    jest.spyOn(storage, 'markFailed').mockRejectedValue(conditionalError);
+    jest.spyOn(storage, 'getRequest').mockResolvedValue({ ...request, status: 'RUNNING' });
+    jest.spyOn(SFNClient.prototype, 'send').mockImplementation(() => { throw new Error('connection lost'); });
+
+    await expect(service.createRequest({
+      service: 'automotive-data-center',
+      operation: 'get-vehicle-status',
+      parameters: { vehicleId: 'vehicle-1' },
+    })).resolves.toMatchObject({ status: 'PENDING' });
   });
 
   it('returns a request read from shared storage', async () => {
@@ -151,11 +212,11 @@ describe('RequestsService', () => {
     });
   });
 
-  it('preserves the conflict behavior for unfinished requests', async () => {
+  it.each(['PENDING', 'RUNNING'] as const)('returns conflict for %s requests', async (status) => {
     const { service, storage } = createService();
     jest.spyOn(storage, 'getRequest').mockResolvedValue({
       ...request,
-      status: 'PENDING',
+      status,
     });
 
     await expect(service.getRequestResult('request-1')).rejects.toBeInstanceOf(

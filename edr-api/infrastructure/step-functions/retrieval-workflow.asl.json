@@ -10,7 +10,27 @@
         "maxAttempts": 3
       },
       "ResultPath": "$.retry",
-      "Next": "ValidateRequest"
+      "Next": "MarkRunning"
+    },
+    "MarkRunning": {
+      "Type": "Task",
+      "Resource": "arn:aws:states:::lambda:invoke",
+      "Parameters": {
+        "FunctionName": "${WorkflowSupportFunctionArn}",
+        "Payload": {
+          "action": "MARK_RUNNING",
+          "requestId.$": "$.requestId"
+        }
+      },
+      "ResultPath": null,
+      "Next": "ValidateRequest",
+      "Catch": [
+        {
+          "ErrorEquals": ["States.ALL"],
+          "ResultPath": "$.markRunningTaskError",
+          "Next": "MarkFailed"
+        }
+      ]
     },
     "ValidateRequest": {
       "Type": "Task",
@@ -48,8 +68,10 @@
       "Type": "Choice",
       "Choices": [
         {
-          "Variable": "$.validationResponse.Payload.outcome",
-          "StringEquals": "VALID",
+          "And": [
+            { "Variable": "$.validationResponse.Payload.outcome", "IsPresent": true },
+            { "Variable": "$.validationResponse.Payload.outcome", "StringEquals": "VALID" }
+          ],
           "Next": "AuthorizeRequest"
         }
       ],
@@ -90,12 +112,35 @@
       "Type": "Choice",
       "Choices": [
         {
-          "Variable": "$.authorizationResponse.Payload.outcome",
-          "StringEquals": "AUTHORIZED",
-          "Next": "InvokeProvider"
+          "And": [
+            { "Variable": "$.authorizationResponse.Payload.outcome", "IsPresent": true },
+            { "Variable": "$.authorizationResponse.Payload.outcome", "StringEquals": "AUTHORIZED" }
+          ],
+          "Next": "UpdateAttempts"
         }
       ],
       "Default": "MarkFailed"
+    },
+    "UpdateAttempts": {
+      "Type": "Task",
+      "Resource": "arn:aws:states:::lambda:invoke",
+      "Parameters": {
+        "FunctionName": "${WorkflowSupportFunctionArn}",
+        "Payload": {
+          "action": "UPDATE_ATTEMPTS",
+          "requestId.$": "$.requestId",
+          "attempts.$": "$.retry.attempt"
+        }
+      },
+      "ResultPath": null,
+      "Next": "InvokeProvider",
+      "Catch": [
+        {
+          "ErrorEquals": ["States.ALL"],
+          "ResultPath": "$.updateAttemptsTaskError",
+          "Next": "MarkFailed"
+        }
+      ]
     },
     "InvokeProvider": {
       "Type": "Task",
@@ -132,18 +177,24 @@
       "Type": "Choice",
       "Choices": [
         {
-          "Variable": "$.providerResponse.Payload.outcome",
-          "StringEquals": "SUCCESS",
+          "And": [
+            { "Variable": "$.providerResponse.Payload.outcome", "IsPresent": true },
+            { "Variable": "$.providerResponse.Payload.outcome", "StringEquals": "SUCCESS" }
+          ],
           "Next": "NormalizeResult"
         },
         {
-          "Variable": "$.providerResponse.Payload.outcome",
-          "StringEquals": "RETRYABLE",
+          "And": [
+            { "Variable": "$.providerResponse.Payload.outcome", "IsPresent": true },
+            { "Variable": "$.providerResponse.Payload.outcome", "StringEquals": "RETRYABLE" }
+          ],
           "Next": "CheckRetryLimit"
         },
         {
-          "Variable": "$.providerResponse.Payload.outcome",
-          "StringEquals": "FAILED",
+          "And": [
+            { "Variable": "$.providerResponse.Payload.outcome", "IsPresent": true },
+            { "Variable": "$.providerResponse.Payload.outcome", "StringEquals": "FAILED" }
+          ],
           "Next": "MarkFailed"
         }
       ],
@@ -266,7 +317,7 @@
     "WaitBeforeRetry": {
       "Type": "Wait",
       "SecondsPath": "$.retry.delaySeconds",
-      "Next": "InvokeProvider"
+      "Next": "UpdateAttempts"
     },
     "NormalizeResult": {
       "Type": "Task",

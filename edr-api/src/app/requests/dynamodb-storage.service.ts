@@ -17,6 +17,24 @@ export class DynamoDBStorageService {
       new PutCommand({
         TableName: this.tableName,
         Item: request,
+        ConditionExpression: 'attribute_not_exists(#requestId)',
+        ExpressionAttributeNames: { '#requestId': 'requestId' },
+      }),
+    );
+  }
+
+  async markRunning(requestId: string): Promise<void> {
+    await this.client.send(
+      new UpdateCommand({
+        TableName: this.tableName,
+        Key: { requestId },
+        UpdateExpression: 'SET #status = :running',
+        ConditionExpression: '#status = :pending',
+        ExpressionAttributeNames: { '#status': 'status' },
+        ExpressionAttributeValues: {
+          ':pending': 'PENDING',
+          ':running': 'RUNNING',
+        },
       }),
     );
   }
@@ -39,12 +57,13 @@ export class DynamoDBStorageService {
         TableName: this.tableName,
         Key: { requestId },
         UpdateExpression: 'SET #attempts = :attempts',
-        ConditionExpression: 'attribute_exists(#requestId)',
+        ConditionExpression: 'attribute_exists(#requestId) AND #status = :running',
         ExpressionAttributeNames: {
           '#attempts': 'attempts',
           '#requestId': 'requestId',
+          '#status': 'status',
         },
-        ExpressionAttributeValues: { ':attempts': attempts },
+        ExpressionAttributeValues: { ':attempts': attempts, ':running': 'RUNNING' },
       }),
     );
   }
@@ -95,6 +114,7 @@ export class DynamoDBStorageService {
     requestId: string,
     error: NonNullable<RetrievalRequest['error']>,
     completedAt: string,
+    onlyPending = false,
   ): Promise<void> {
     await this.client.send(
       new UpdateCommand({
@@ -102,7 +122,9 @@ export class DynamoDBStorageService {
         Key: { requestId },
         UpdateExpression:
           'SET #status = :status, #error = :error, #completedAt = :completedAt',
-        ConditionExpression: 'attribute_exists(#requestId)',
+        ConditionExpression: onlyPending
+          ? 'attribute_exists(#requestId) AND #status = :pending'
+          : 'attribute_exists(#requestId) AND (#status = :pending OR #status = :running)',
         ExpressionAttributeNames: {
           '#completedAt': 'completedAt',
           '#error': 'error',
@@ -113,6 +135,8 @@ export class DynamoDBStorageService {
           ':completedAt': completedAt,
           ':error': error,
           ':status': 'FAILED',
+          ':pending': 'PENDING',
+          ...(!onlyPending ? { ':running': 'RUNNING' } : {}),
         },
       }),
     );
