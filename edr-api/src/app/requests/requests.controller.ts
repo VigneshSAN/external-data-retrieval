@@ -24,8 +24,8 @@ export class RequestsController {
     }
 
     @Get(':requestId/result')
-    getRequestResult(@Param('requestId') requestId: string) {
-        const request = this.requestService.getRequestResult(requestId);
+    async getRequestResult(@Param('requestId') requestId: string) {
+        const request = await this.requestService.getRequestResult(requestId);
         return request.result;
     }
 }

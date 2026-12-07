@@ -2,6 +2,7 @@ const { NxAppWebpackPlugin } = require('@nx/webpack/app-plugin');
 const { join } = require('path');
 
 module.exports = {
+  entry: {},
   target: 'node',
   output: {
     path: join(__dirname, '../dist/provider-lambda'),

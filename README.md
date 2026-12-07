@@ -1,110 +1,256 @@
-# ExternalDataRetrieval
+# External Data Retrieval (EDR)
 
-<a alt="Nx logo" href="https://nx.dev" target="_blank" rel="noreferrer"><img src="https://raw.githubusercontent.com/nrwl/nx/master/images/nx-logo.png" width="45"></a>
+EDR accepts asynchronous automotive data requests through a NestJS API. It stores
+each request in DynamoDB and starts an AWS Step Functions workflow that validates,
+authorizes, and retrieves data from a mock provider. A shared Workflow Support
+Lambda normalizes the response and persists the result and final status.
 
-✨ Your new, shiny [Nx workspace](https://nx.dev) is ready ✨.
+```mermaid
+flowchart LR
+    C[Client] -->|POST request| API[NestJS API]
+    API -->|Create PENDING request| DB[(DynamoDB)]
+    API -->|Start execution| SF[Step Functions]
+    SF --> V[Validation Lambda]
+    V --> A[Authorization Lambda]
+    A --> P[Provider Lambda]
+    P -->|Response or retry| SF
+    SF -->|Normalize, store, update status| W[Workflow Support Lambda]
+    W -->|Result and status| DB
+    C -->|Poll status / retrieve result| API
+    API -->|Read request and result| DB
+```
 
-[Learn more about this workspace setup and its capabilities](https://nx.dev/nx-api/js?utm_source=nx_project&utm_medium=readme&utm_campaign=nx_projects) or run `npx nx graph` to visually explore what was created. Now, let's get you up to speed!
+## Prerequisites and setup
 
-## Generate a library
+- Node.js and npm; the workspace specifies npm 11.3.0. Lambda bundles target
+  the Terraform default runtime `nodejs22.x`.
+- Terraform 1.5 or later for infrastructure; AWS credentials and permissions
+  are required to plan or deploy and to use the API with AWS.
+- A DynamoDB requests table and Step Functions state machine in the configured
+  AWS region. Terraform can provision these; there is no local AWS emulator
+  configured in this repository.
+
+From the repository root:
 
 ```sh
-npx nx g @nx/js:lib packages/pkg1 --publishable --importPath=@my-org/pkg1
+npm ci
 ```
 
-## Run tasks
-
-To build the library use:
+Set the environment variables below, then start the API:
 
 ```sh
-npx nx build pkg1
+npx nx serve @external-data-retrieval/edr-api
 ```
 
-To run any task with Nx use:
+The default base URL is `http://localhost:3000/api`. The API can start locally
+without AWS resources, but creating and retrieving requests requires access to
+the configured DynamoDB table and state machine.
+
+### Environment variables
+
+| Variable | Used by | Purpose |
+| --- | --- | --- |
+| `EDR_API_KEY` | API | Required key for creating requests; send it in `x-api-key`. |
+| `EDR_REQUESTS_TABLE` | API and Workflow Support Lambda | DynamoDB table name. Terraform sets it for the Lambda and outputs it for the API. |
+| `EDR_STATE_MACHINE_ARN` | API | State machine ARN used to start executions; available as a Terraform output. |
+| `AWS_REGION` | Local API | AWS region for the SDK clients. Supply credentials through the AWS SDK's normal credential chain. |
+| `PORT` | API | Optional listening port; defaults to `3000`. |
+
+Keep the API key and AWS credentials out of source control. The API key is not
+passed to the workflow.
+
+### Deployment boundary and API permissions
+
+The NestJS API runs locally with the `nx serve` command above. Terraform
+provisions the AWS table, workflow, and Lambdas separately; it does **not**
+deploy the NestJS API. After provisioning, set `EDR_REQUESTS_TABLE` and
+`EDR_STATE_MACHINE_ARN` in the API environment to the Terraform outputs
+`requests_table_name` and `retrieval_state_machine_arn`, respectively. Set
+`AWS_REGION` to the resources' region.
+
+The local API needs AWS credentials from the SDK credential chain with these
+permissions, scoped to the corresponding resources:
+
+- `dynamodb:GetItem`, `dynamodb:PutItem`, and `dynamodb:UpdateItem` on the
+  requests table.
+- `states:StartExecution` on the retrieval state machine.
+
+Terraform creates an API execution role with these permissions and outputs its
+ARN as `api_lambda_execution_role_arn`. That role trusts the Lambda service;
+it is not automatically used by the local API. Use a local AWS identity with
+equivalent permissions, or configure an appropriate trusted role for the
+chosen API hosting environment. Terraform does not configure an API host.
+Live AWS deployment has not been performed or verified.
+
+## API
+
+The supported service is `automotive-data-center`; operations are
+`get-vehicle-status`, `get-service-history`, and `get-recall-data`. The API
+applies a global limit of 10 requests per 60 seconds.
+
+### Create a request
 
 ```sh
-npx nx <target> <project-name>
+curl -X POST http://localhost:3000/api/requests \
+  -H 'Content-Type: application/json' \
+  -H "x-api-key: $EDR_API_KEY" \
+  -d '{"service":"automotive-data-center","operation":"get-vehicle-status","parameters":{"vehicleId":"vehicle-1"}}'
 ```
 
-These targets are either [inferred automatically](https://nx.dev/concepts/inferred-tasks?utm_source=nx_project&utm_medium=readme&utm_campaign=nx_projects) or defined in the `project.json` or `package.json` files.
+Example response (`202 Accepted`):
 
-[More about running tasks in the docs &raquo;](https://nx.dev/features/run-tasks?utm_source=nx_project&utm_medium=readme&utm_campaign=nx_projects)
-
-## Versioning and releasing
-
-To version and release the library use
-
-```
-npx nx release
+```json
+{
+  "requestId": "a515693a-2d55-4802-8526-68b4c5dff333",
+  "status": "PENDING",
+  "message": "Request accepted for processing"
+}
 ```
 
-Pass `--dry-run` to see what would happen without actually releasing the library.
+Invalid DTO input returns `400`; a missing or incorrect API key returns `401`.
+If starting the workflow fails, the API attempts to mark the record `FAILED`
+and returns `503` (or `500` if the failure status cannot be saved).
 
-[Learn more about Nx release &raquo;](https://nx.dev/features/manage-releases?utm_source=nx_project&utm_medium=readme&utm_campaign=nx_projects)
+### Poll status
 
-## Keep TypeScript project references up to date
-
-Nx automatically updates TypeScript [project references](https://www.typescriptlang.org/docs/handbook/project-references.html) in `tsconfig.json` files to ensure they remain accurate based on your project dependencies (`import` or `require` statements). This sync is automatically done when running tasks such as `build` or `typecheck`, which require updated references to function correctly.
-
-To manually trigger the process to sync the project graph dependencies information to the TypeScript project references, run the following command:
+Replace the example ID with the returned `requestId`:
 
 ```sh
-npx nx sync
+curl http://localhost:3000/api/requests/a515693a-2d55-4802-8526-68b4c5dff333
 ```
 
-You can enforce that the TypeScript project references are always in the correct state when running in CI by adding a step to your CI job configuration that runs the following command:
+Example response (`200 OK`):
+
+```json
+{
+  "requestId": "a515693a-2d55-4802-8526-68b4c5dff333",
+  "service": "automotive-data-center",
+  "operation": "get-vehicle-status",
+  "parameters": { "vehicleId": "vehicle-1" },
+  "status": "PENDING",
+  "createdAt": "2026-01-01T00:00:00.000Z",
+  "attempts": 0
+}
+```
+
+Completed records may also contain `completedAt` and either `result` or
+`error`. An unknown ID returns `404`.
+
+### Retrieve a result
 
 ```sh
-npx nx sync:check
+curl http://localhost:3000/api/requests/a515693a-2d55-4802-8526-68b4c5dff333/result
 ```
 
-[Learn more about nx sync](https://nx.dev/reference/nx-commands#sync)
+Example response after success (`200 OK`):
 
-## Set up CI!
+```json
+{
+  "data": {
+    "vehicleId": "vehicle-1",
+    "vehicleStatus": "ACTIVE",
+    "manufacturer": "Example Motors",
+    "model": "EV-X1",
+    "year": 2025
+  },
+  "retrievedAt": "2026-01-01T00:00:01.000Z",
+  "source": "automotive-data-center"
+}
+```
 
-### Step 1
+The result endpoint returns `404` for an unknown ID and `409` if the request
+is not `SUCCESS`. The GET endpoints do not currently check an API key.
+`GET /api` returns `{"message":"Hello API"}`.
 
-To connect to Nx Cloud, run the following command:
+## Mock provider scenarios
+
+Use one of these `parameters.vehicleId` values with any supported operation:
+
+| Vehicle ID | Simulated behavior |
+| --- | --- |
+| `vehicle-1` (or another ordinary ID) | Successful fictional response for the selected operation. |
+| `vehicle-invalid` | Provider validation failure: `400`; no retry. |
+| `vehicle-unauthorized` | Provider authorization failure: `403`; no retry. This is separate from the API-key check. |
+| `vehicle-timeout` | Provider takes five seconds; the Lambda aborts after three seconds and reports a retryable `504`. |
+| `vehicle-429` | Provider rate limit: `429`, with a five-second retry delay. |
+| `vehicle-500` | Provider server error: `500`, with backoff. |
+
+An empty vehicle ID is rejected by API validation. A whitespace-only ID passes
+the API DTO but is intentionally rejected by the workflow validation Lambda.
+Unsupported services and operations are rejected by the API DTO before the
+workflow runs.
+
+## Workflow and retries
+
+The [ASL definition](edr-api/infrastructure/step-functions/retrieval-workflow.asl.json)
+initializes an attempt counter, invokes validation and authorization, and
+then invokes the provider. On success, Workflow Support normalizes to
+`{ data, retrievedAt, source: 'automotive-data-center' }`, stores the result,
+and marks the record `SUCCESS`. Failures are sent to Workflow Support to mark
+the record `FAILED` with available error details.
+
+Retryable provider responses (timeouts, `429`, and `5xx`) and selected provider
+task errors use a maximum of **three total attempts**. A positive provider
+`retryAfterSeconds` is used when present; otherwise the delays are one and two
+seconds. Validation and authorization failures are not retried. The retry
+counter is workflow state; the API record's `attempts` field is not updated by
+the current workflow.
+
+## Build and test
+
+From the repository root:
 
 ```sh
-npx nx connect
+npx nx run-many -t build-provider-lambda build-request-validation-lambda build-authorization-lambda build-workflow-support-lambda --projects=@external-data-retrieval/edr-api --parallel=2 --skip-nx-cache --output-style=static
+npx nx run @external-data-retrieval/edr-api:test --skip-nx-cache --runInBand --output-style=static
+npx tsc --noEmit -p edr-api/tsconfig.app.json
+./node_modules/.bin/asl-validator --json-path edr-api/infrastructure/step-functions/retrieval-workflow.asl.json --no-arn-check
 ```
 
-Connecting to Nx Cloud ensures a [fast and scalable CI](https://nx.dev/ci/intro/why-nx-cloud?utm_source=nx_project&utm_medium=readme&utm_campaign=nx_projects) pipeline. It includes features such as:
+The four complete Lambda build outputs are in `dist/provider-lambda`,
+`dist/request-validation-lambda`, `dist/authorization-lambda`, and
+`dist/workflow-support-lambda`. Terraform archives each entire output directory.
 
-- [Remote caching](https://nx.dev/ci/features/remote-cache?utm_source=nx_project&utm_medium=readme&utm_campaign=nx_projects)
-- [Task distribution across multiple machines](https://nx.dev/ci/features/distribute-task-execution?utm_source=nx_project&utm_medium=readme&utm_campaign=nx_projects)
-- [Automated e2e test splitting](https://nx.dev/ci/features/split-e2e-tasks?utm_source=nx_project&utm_medium=readme&utm_campaign=nx_projects)
-- [Task flakiness detection and rerunning](https://nx.dev/ci/features/flaky-tasks?utm_source=nx_project&utm_medium=readme&utm_campaign=nx_projects)
+## Terraform
 
-### Step 2
-
-Use the following command to configure a CI workflow for your workspace:
+Build all four Lambda bundles first using the command above. To initialize and
+validate without configuring a backend or AWS credentials:
 
 ```sh
-npx nx g ci-workflow
+cd edr-api/infrastructure/terraform
+terraform fmt -check -recursive
+terraform init -backend=false
+terraform validate
 ```
 
-[Learn more about Nx on CI](https://nx.dev/ci/intro/ci-with-nx#ready-get-started-with-your-provider?utm_source=nx_project&utm_medium=readme&utm_campaign=nx_projects)
+For an intended AWS deployment, configure AWS credentials and permissions, then
+initialize normally, review a plan, and apply it explicitly. Replace the example
+region as needed; `aws_region` is required. Review the optional configuration
+variables in [variables.tf](edr-api/infrastructure/terraform/variables.tf).
+Applying creates AWS resources and may incur charges.
 
-## Install Nx Console
+```sh
+terraform init
+terraform plan -var='aws_region=us-east-1'
+terraform apply -var='aws_region=us-east-1'
+terraform output
+```
 
-Nx Console is an editor extension that enriches your developer experience. It lets you run tasks, generate code, and improves code autocompletion in your IDE. It is available for VSCode and IntelliJ.
+Terraform provisions the DynamoDB table, four workflow Lambdas, their log
+groups and roles, and the state machine. Its outputs include the table name,
+state machine ARN, and an API Lambda execution role. Configure the API's
+environment from the outputs and provide suitable DynamoDB and Step Functions
+permissions to wherever the API runs.
 
-[Install Nx Console &raquo;](https://nx.dev/getting-started/editor-setup?utm_source=nx_project&utm_medium=readme&utm_campaign=nx_projects)
+## Known limitations
 
-## Useful links
-
-Learn more:
-
-- [Learn more about this workspace setup](https://nx.dev/nx-api/js?utm_source=nx_project&utm_medium=readme&utm_campaign=nx_projects)
-- [Learn about Nx on CI](https://nx.dev/ci/intro/ci-with-nx?utm_source=nx_project&utm_medium=readme&utm_campaign=nx_projects)
-- [Releasing Packages with Nx release](https://nx.dev/features/manage-releases?utm_source=nx_project&utm_medium=readme&utm_campaign=nx_projects)
-- [What are Nx plugins?](https://nx.dev/concepts/nx-plugins?utm_source=nx_project&utm_medium=readme&utm_campaign=nx_projects)
-
-And join the Nx community:
-
-- [Discord](https://go.nx.dev/community)
-- [Follow us on X](https://twitter.com/nxdevtools) or [LinkedIn](https://www.linkedin.com/company/nrwl)
-- [Our Youtube channel](https://www.youtube.com/@nxdevtools)
-- [Our blog](https://nx.dev/blog?utm_source=nx_project&utm_medium=readme&utm_campaign=nx_projects)
+- AWS deployment has not been performed or verified end-to-end.
+- Terraform does **not** deploy the NestJS API. The repository currently has a
+  server bootstrap, not a Lambda-compatible API handler; an API hosting and
+  integration setup is required separately. The Terraform API role trusts Lambda.
+- The provider is a deterministic mock, not an external automotive service.
+- If the workflow's failure handler cannot update DynamoDB, a request may remain
+  in its previous status. API start failures also cannot be marked failed if
+  the DynamoDB update fails.
+- `RUNNING` is defined as a request status but is not set by the current
+  workflow; `attempts` remains at its initial value.

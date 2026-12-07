@@ -17,7 +17,11 @@
       "Resource": "arn:aws:states:::lambda:invoke",
       "Parameters": {
         "FunctionName": "${ValidateRequestFunctionArn}",
-        "Payload.$": "$"
+        "Payload": {
+          "service.$": "$.service",
+          "operation.$": "$.operation",
+          "parameters.$": "$.parameters"
+        }
       },
       "ResultPath": "$.validationResponse",
       "Next": "CheckValidation",
@@ -56,7 +60,10 @@
       "Resource": "arn:aws:states:::lambda:invoke",
       "Parameters": {
         "FunctionName": "${AuthorizeRequestFunctionArn}",
-        "Payload.$": "$"
+        "Payload": {
+          "service.$": "$.service",
+          "operation.$": "$.operation"
+        }
       },
       "ResultPath": "$.authorizationResponse",
       "Next": "CheckAuthorization",
@@ -95,7 +102,10 @@
       "Resource": "arn:aws:states:::lambda:invoke",
       "Parameters": {
         "FunctionName": "${InvokeProviderFunctionArn}",
-        "Payload.$": "$"
+        "Payload": {
+          "operation.$": "$.operation",
+          "vehicleId.$": "$.parameters.vehicleId"
+        }
       },
       "ResultPath": "$.providerResponse",
       "Next": "EvaluateProviderResponse",
@@ -108,8 +118,8 @@
             "Lambda.AWSLambdaException",
             "Lambda.SdkClientException"
           ],
-          "ResultPath": "$.providerTaskError",
-          "Next": "MarkFailed"
+          "ResultPath": "$.providerResponse",
+          "Next": "CheckRetryLimit"
         },
         {
           "ErrorEquals": ["States.ALL"],
@@ -154,8 +164,16 @@
       "Type": "Choice",
       "Choices": [
         {
-          "Variable": "$.providerResponse.Payload.statusCode",
-          "NumericEquals": 429,
+          "And": [
+            {
+              "Variable": "$.providerResponse.Payload.statusCode",
+              "IsPresent": true
+            },
+            {
+              "Variable": "$.providerResponse.Payload.statusCode",
+              "NumericEquals": 429
+            }
+          ],
           "Next": "SetRateLimitExhaustedError"
         }
       ],
@@ -254,8 +272,11 @@
       "Type": "Task",
       "Resource": "arn:aws:states:::lambda:invoke",
       "Parameters": {
-        "FunctionName": "${NormalizeResultFunctionArn}",
-        "Payload.$": "$"
+        "FunctionName": "${WorkflowSupportFunctionArn}",
+        "Payload": {
+          "action": "NORMALIZE",
+          "providerResponse.$": "$.providerResponse"
+        }
       },
       "ResultPath": "$.normalizedResult",
       "Next": "StoreResult",
@@ -282,8 +303,12 @@
       "Type": "Task",
       "Resource": "arn:aws:states:::lambda:invoke",
       "Parameters": {
-        "FunctionName": "${StoreResultFunctionArn}",
-        "Payload.$": "$"
+        "FunctionName": "${WorkflowSupportFunctionArn}",
+        "Payload": {
+          "action": "STORE_RESULT",
+          "requestId.$": "$.requestId",
+          "normalizedResult.$": "$.normalizedResult"
+        }
       },
       "ResultPath": "$.storageResponse",
       "Next": "MarkSuccess",
@@ -310,9 +335,13 @@
       "Type": "Task",
       "Resource": "arn:aws:states:::lambda:invoke",
       "Parameters": {
-        "FunctionName": "${MarkRequestSucceededFunctionArn}",
-        "Payload.$": "$"
+        "FunctionName": "${WorkflowSupportFunctionArn}",
+        "Payload": {
+          "action": "MARK_SUCCESS",
+          "requestId.$": "$.requestId"
+        }
       },
+      "ResultPath": "$.successResponse",
       "End": true,
       "Catch": [
         {
@@ -337,8 +366,8 @@
       "Type": "Task",
       "Resource": "arn:aws:states:::lambda:invoke",
       "Parameters": {
-        "FunctionName": "${MarkRequestFailedFunctionArn}",
-        "Payload.$": "$"
+        "FunctionName": "${WorkflowSupportFunctionArn}",
+        "Payload.$": "States.JsonMerge($, States.StringToJson(\"{\\\"action\\\":\\\"MARK_FAILED\\\"}\"), false)"
       },
       "ResultPath": "$.failureResponse",
       "Next": "WorkflowFailed",

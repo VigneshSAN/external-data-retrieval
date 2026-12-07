@@ -1,0 +1,185 @@
+import { DynamoDBStorageService } from '../requests/dynamodb-storage.service';
+import type { RetrievalRequest } from '../requests/interface/retrieval-request.interface';
+
+export interface WorkflowSupportInput {
+  action?: unknown;
+  [key: string]: unknown;
+}
+
+export interface NormalizedResult extends Record<string, unknown> {
+  data: Record<string, unknown>;
+  retrievedAt: string;
+  source: 'automotive-data-center';
+}
+
+export type WorkflowSupportResponse =
+  | NormalizedResult
+  | { requestId: string; outcome: 'STORED' }
+  | { requestId: string; status: 'SUCCESS' }
+  | { requestId: string; status: 'FAILED' };
+
+const storage = new DynamoDBStorageService();
+
+function isRecord(value: unknown): value is Record<string, unknown> {
+  return typeof value === 'object' && value !== null && !Array.isArray(value);
+}
+
+function requiredRequestId(input: Record<string, unknown>): string {
+  if (typeof input.requestId !== 'string' || !input.requestId.trim()) {
+    throw new Error('requestId is required');
+  }
+
+  return input.requestId;
+}
+
+function getNormalizedResult(
+  input: Record<string, unknown>,
+): NormalizedResult {
+  const resultEnvelope = input.normalizedResult;
+  if (!isRecord(resultEnvelope) || !isRecord(resultEnvelope.Payload)) {
+    throw new Error('normalizedResult.Payload must be an object');
+  }
+
+  const result = resultEnvelope.Payload;
+  if (
+    !isRecord(result.data) ||
+    typeof result.retrievedAt !== 'string' ||
+    result.source !== 'automotive-data-center'
+  ) {
+    throw new Error('normalized result has an invalid shape');
+  }
+
+  return {
+    data: result.data,
+    retrievedAt: result.retrievedAt,
+    source: 'automotive-data-center',
+  };
+}
+
+function getErrorDetails(
+  input: Record<string, unknown>,
+): NonNullable<RetrievalRequest['error']> {
+  const workflowError = input.workflowError;
+  if (isRecord(workflowError)) {
+    const code =
+      typeof workflowError.statusCode === 'number'
+        ? workflowError.statusCode
+        : typeof workflowError.code === 'number'
+          ? workflowError.code
+          : 500;
+    const message =
+      typeof workflowError.message === 'string'
+        ? workflowError.message
+        : typeof workflowError.code === 'string'
+          ? workflowError.code
+          : 'Request processing failed';
+    return { code, message };
+  }
+
+  for (const responseName of [
+    'providerResponse',
+    'authorizationResponse',
+    'validationResponse',
+  ]) {
+    const response = input[responseName];
+    const payload = isRecord(response) ? response.Payload : undefined;
+    if (!isRecord(payload)) {
+      continue;
+    }
+
+    if (isRecord(payload.error)) {
+      return {
+        code:
+          typeof payload.error.code === 'number' ? payload.error.code : 500,
+        message:
+          typeof payload.error.message === 'string'
+            ? payload.error.message
+            : 'Request processing failed',
+      };
+    }
+
+    if (Array.isArray(payload.errors)) {
+      const message = payload.errors
+        .filter(isRecord)
+        .map((error) => {
+          const field = typeof error.field === 'string' ? error.field : 'request';
+          const detail =
+            typeof error.message === 'string' ? error.message : 'is invalid';
+          return `${field}: ${detail}`;
+        })
+        .join('; ');
+      return {
+        code: 400,
+        message: message || 'Request validation failed',
+      };
+    }
+  }
+
+  for (const errorName of [
+    'validationTaskError',
+    'authorizationTaskError',
+    'providerTaskError',
+    'normalizationTaskError',
+    'storageTaskError',
+    'markSuccessTaskError',
+    'failureHandlerError',
+  ]) {
+    const taskError = input[errorName];
+    if (isRecord(taskError)) {
+      const message =
+        typeof taskError.Cause === 'string'
+          ? taskError.Cause
+          : typeof taskError.Error === 'string'
+            ? taskError.Error
+            : 'Request processing failed';
+      return { code: 500, message };
+    }
+  }
+
+  return { code: 500, message: 'Request processing failed' };
+}
+
+export async function handler(
+  input: unknown,
+): Promise<WorkflowSupportResponse> {
+  if (!isRecord(input)) {
+    throw new Error('Workflow support input must be an object');
+  }
+
+  switch (input.action) {
+    case 'NORMALIZE': {
+      const providerResponse = input.providerResponse;
+      const providerPayload = isRecord(providerResponse)
+        ? providerResponse.Payload
+        : undefined;
+      if (!isRecord(providerPayload) || !isRecord(providerPayload.data)) {
+        throw new Error('providerResponse.Payload.data must be an object');
+      }
+
+      return {
+        data: providerPayload.data,
+        retrievedAt: new Date().toISOString(),
+        source: 'automotive-data-center',
+      };
+    }
+    case 'STORE_RESULT': {
+      const requestId = requiredRequestId(input);
+      const result = getNormalizedResult(input);
+      await storage.storeResult(requestId, result);
+      return { requestId, outcome: 'STORED' };
+    }
+    case 'MARK_SUCCESS': {
+      const requestId = requiredRequestId(input);
+      await storage.markSuccess(requestId, new Date().toISOString());
+      return { requestId, status: 'SUCCESS' };
+    }
+    case 'MARK_FAILED': {
+      const requestId = requiredRequestId(input);
+      const error = getErrorDetails(input);
+      await storage.markFailed(requestId, error, new Date().toISOString());
+      return { requestId, status: 'FAILED' };
+    }
+    default:
+      throw new Error('Unsupported workflow support action');
+  }
+}
