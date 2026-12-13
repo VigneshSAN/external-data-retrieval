@@ -17,6 +17,8 @@ locals {
       bundle_dir = abspath("${path.module}/../../../dist/workflow-support-lambda")
     }
   }
+
+  api_lambda_name = "${var.name_prefix}-api"
 }
 
 data "aws_iam_policy_document" "lambda_trust" {
@@ -180,14 +182,56 @@ resource "aws_sfn_state_machine" "retrieval" {
     }
   )
 
-  depends_on = [aws_iam_role_policy.step_functions_invoke]
+  logging_configuration {
+    log_destination        = "${aws_cloudwatch_log_group.step_functions.arn}:*"
+    include_execution_data = false
+    level                  = "ERROR"
+  }
+
+  depends_on = [
+    aws_iam_role_policy.step_functions_invoke,
+    aws_iam_role_policy.step_functions_logs,
+  ]
 
   tags = var.tags
 }
 
-resource "aws_iam_role" "api_execution" {
-  name               = "${var.name_prefix}-api-execution"
-  assume_role_policy = data.aws_iam_policy_document.lambda_trust.json
+resource "aws_cloudwatch_log_group" "step_functions" {
+  name              = "/aws/vendedlogs/states/${var.name_prefix}-retrieval-workflow"
+  retention_in_days = var.log_retention_days
+
+  tags = var.tags
+}
+
+# CloudWatch Logs log delivery actions do not support resource-level scoping.
+resource "aws_iam_role_policy" "step_functions_logs" {
+  name = "${var.name_prefix}-step-functions-logs"
+  role = aws_iam_role.step_functions_execution.id
+  policy = jsonencode({
+    Version = "2012-10-17"
+    Statement = [{
+      Effect = "Allow"
+      Action = [
+        "logs:CreateLogDelivery",
+        "logs:GetLogDelivery",
+        "logs:UpdateLogDelivery",
+        "logs:DeleteLogDelivery",
+        "logs:ListLogDeliveries",
+        "logs:PutResourcePolicy",
+        "logs:DescribeResourcePolicies",
+        "logs:DescribeLogGroups",
+      ]
+      Resource = "*"
+    }]
+  })
+}
+
+# The secret value is set out of band (see README) so it never enters
+# source control, Terraform variables, or Terraform state.
+resource "aws_secretsmanager_secret" "api_key" {
+  name                    = "${var.name_prefix}/api-key"
+  description             = "API key accepted in the x-api-key header by the EDR API."
+  recovery_window_in_days = var.secret_recovery_window_days
 
   tags = var.tags
 }
@@ -212,6 +256,76 @@ resource "aws_iam_role_policy" "api_access" {
         Action   = ["states:StartExecution"]
         Resource = aws_sfn_state_machine.retrieval.arn
       },
+      {
+        Effect   = "Allow"
+        Action   = ["secretsmanager:GetSecretValue"]
+        Resource = aws_secretsmanager_secret.api_key.arn
+      },
     ]
   })
+}
+
+# The API Lambda is separate from the workflow Lambdas because it needs the
+# state machine ARN, and the state machine needs the workflow Lambda ARNs.
+data "archive_file" "api_bundle" {
+  type        = "zip"
+  source_dir  = abspath("${path.module}/../../../dist/api-lambda")
+  output_path = "${path.module}/.terraform/api.zip"
+}
+
+resource "aws_cloudwatch_log_group" "api" {
+  name              = "/aws/lambda/${local.api_lambda_name}"
+  retention_in_days = var.log_retention_days
+
+  tags = var.tags
+}
+
+resource "aws_iam_role" "api_execution" {
+  name               = "${local.api_lambda_name}-execution"
+  assume_role_policy = data.aws_iam_policy_document.lambda_trust.json
+
+  tags = var.tags
+}
+
+resource "aws_iam_role_policy" "api_logs" {
+  name = "${local.api_lambda_name}-logs"
+  role = aws_iam_role.api_execution.id
+  policy = jsonencode({
+    Version = "2012-10-17"
+    Statement = [{
+      Effect = "Allow"
+      Action = [
+        "logs:CreateLogStream",
+        "logs:PutLogEvents",
+      ]
+      Resource = "${aws_cloudwatch_log_group.api.arn}:*"
+    }]
+  })
+}
+
+resource "aws_lambda_function" "api" {
+  function_name    = local.api_lambda_name
+  role             = aws_iam_role.api_execution.arn
+  runtime          = var.lambda_runtime
+  handler          = "index.handler"
+  filename         = data.archive_file.api_bundle.output_path
+  source_code_hash = data.archive_file.api_bundle.output_base64sha256
+  timeout          = var.api_lambda_timeout_seconds
+  memory_size      = var.api_lambda_memory_size
+
+  environment {
+    variables = {
+      EDR_REQUESTS_TABLE     = aws_dynamodb_table.requests.name
+      EDR_STATE_MACHINE_ARN  = aws_sfn_state_machine.retrieval.arn
+      EDR_API_KEY_SECRET_ARN = aws_secretsmanager_secret.api_key.arn
+    }
+  }
+
+  depends_on = [
+    aws_cloudwatch_log_group.api,
+    aws_iam_role_policy.api_logs,
+    aws_iam_role_policy.api_access,
+  ]
+
+  tags = var.tags
 }

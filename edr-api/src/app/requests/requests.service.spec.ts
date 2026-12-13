@@ -17,7 +17,7 @@ describe('RequestsService', () => {
     service: 'automotive-data-center',
     operation: 'get-vehicle-status',
     parameters: { vehicleId: 'vehicle-1' },
-    status: 'SUCCESS',
+    status: 'SUCCEEDED',
     createdAt: '2026-01-01T00:00:00.000Z',
     completedAt: '2026-01-01T00:01:00.000Z',
     attempts: 1,
@@ -207,7 +207,7 @@ describe('RequestsService', () => {
 
     await expect(service.getRequestResult('request-1')).resolves.toEqual({
       requestId: 'request-1',
-      status: 'SUCCESS',
+      status: 'SUCCEEDED',
       result: request.result,
     });
   });

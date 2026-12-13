@@ -18,7 +18,7 @@ export type WorkflowSupportResponse =
   | { requestId: string; outcome: 'STORED' }
   | { requestId: string; status: 'RUNNING' }
   | { requestId: string; attempts: number }
-  | { requestId: string; status: 'SUCCESS' }
+  | { requestId: string; status: 'SUCCEEDED' }
   | { requestId: string; status: 'FAILED' };
 
 const storage = new DynamoDBStorageService();
@@ -255,7 +255,7 @@ export async function handler(
         new Date().toISOString(),
       );
 
-      return { requestId, status: 'SUCCESS' };
+      return { requestId, status: 'SUCCEEDED' };
     }
 
     case 'MARK_FAILED': {

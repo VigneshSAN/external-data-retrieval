@@ -140,7 +140,7 @@ export class RequestsService {
             );
         }
 
-        if (request.status !== 'SUCCESS') {
+        if (request.status !== 'SUCCEEDED') {
             throw new ConflictException({
             message: 'Request has not completed successfully',
             requestId,

@@ -27,7 +27,7 @@ describe('automotive provider handler', () => {
       .mockResolvedValue(data);
 
     await expect(handler({ ...input, operation })).resolves.toEqual({
-      outcome: 'SUCCESS',
+      outcome: 'SUCCEEDED',
       data,
     });
     expect(retrieveData).toHaveBeenCalledWith(

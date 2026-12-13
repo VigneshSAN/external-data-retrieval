@@ -4,6 +4,16 @@
   "private": true,
   "nx": {
     "targets": {
+      "build-api-lambda": {
+        "executor": "nx:run-commands",
+        "options": {
+          "cwd": "edr-api",
+          "command": "webpack-cli build --config webpack.api.config.cjs"
+        },
+        "outputs": [
+          "{workspaceRoot}/dist/api-lambda"
+        ]
+      },
       "build-request-validation-lambda": {
         "executor": "nx:run-commands",
         "options": {

@@ -115,7 +115,7 @@ describe('DynamoDBStorageService', () => {
       ':result': result,
     });
     expect(updateCommands[3].input.ExpressionAttributeValues).toMatchObject({
-      ':status': 'SUCCESS',
+      ':status': 'SUCCEEDED',
     });
     expect(updateCommands[4].input.ExpressionAttributeValues).toMatchObject({
       ':status': 'FAILED',

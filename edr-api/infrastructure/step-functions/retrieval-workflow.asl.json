@@ -145,6 +145,7 @@
     "InvokeProvider": {
       "Type": "Task",
       "Resource": "arn:aws:states:::lambda:invoke",
+      "TimeoutSeconds": 20,
       "Parameters": {
         "FunctionName": "${InvokeProviderFunctionArn}",
         "Payload": {
@@ -179,7 +180,7 @@
         {
           "And": [
             { "Variable": "$.providerResponse.Payload.outcome", "IsPresent": true },
-            { "Variable": "$.providerResponse.Payload.outcome", "StringEquals": "SUCCESS" }
+            { "Variable": "$.providerResponse.Payload.outcome", "StringEquals": "SUCCEEDED" }
           ],
           "Next": "NormalizeResult"
         },

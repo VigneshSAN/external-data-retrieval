@@ -4,7 +4,7 @@ export interface ProviderLambdaInput {
 }
 
 export interface ProviderLambdaSuccessResponse {
-  outcome: 'SUCCESS';
+  outcome: 'SUCCEEDED';
   data: Record<string, unknown>;
 }
 

@@ -67,7 +67,7 @@ describe('workflow support handler', () => {
 
     const result = await handler({
       action: 'NORMALIZE',
-      providerResponse: { Payload: { outcome: 'SUCCESS', data } },
+      providerResponse: { Payload: { outcome: 'SUCCEEDED', data } },
     });
 
     expect(result).toMatchObject({
@@ -110,7 +110,7 @@ describe('workflow support handler', () => {
 
     await expect(
       handler({ action: 'MARK_SUCCESS', requestId: 'request-1' }),
-    ).resolves.toEqual({ requestId: 'request-1', status: 'SUCCESS' });
+    ).resolves.toEqual({ requestId: 'request-1', status: 'SUCCEEDED' });
     expect(markSuccess).toHaveBeenCalledWith(
       'request-1',
       expect.any(String),

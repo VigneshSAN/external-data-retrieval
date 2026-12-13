@@ -53,3 +53,59 @@ variable "tags" {
   type        = map(string)
   default     = {}
 }
+
+variable "environment" {
+  description = "Deployment environment name (for example dev or prod); applied as a tag."
+  type        = string
+  default     = "dev"
+
+  validation {
+    condition     = can(regex("^[a-z][a-z0-9-]{1,14}$", var.environment))
+    error_message = "environment must be 2-15 lowercase letters, digits or hyphens, starting with a letter."
+  }
+}
+
+variable "api_throttle_rate_limit" {
+  description = "Steady-state API Gateway request rate limit (requests per second)."
+  type        = number
+  default     = 10
+
+  validation {
+    condition     = var.api_throttle_rate_limit >= 1
+    error_message = "api_throttle_rate_limit must be at least 1."
+  }
+}
+
+variable "api_throttle_burst_limit" {
+  description = "API Gateway burst limit; requests above the limit receive HTTP 429."
+  type        = number
+  default     = 20
+
+  validation {
+    condition     = var.api_throttle_burst_limit >= 1
+    error_message = "api_throttle_burst_limit must be at least 1."
+  }
+}
+
+variable "api_lambda_timeout_seconds" {
+  description = "Timeout for the API Lambda (API Gateway allows at most 30 seconds)."
+  type        = number
+  default     = 15
+
+  validation {
+    condition     = var.api_lambda_timeout_seconds >= 1 && var.api_lambda_timeout_seconds <= 29
+    error_message = "api_lambda_timeout_seconds must be between 1 and 29."
+  }
+}
+
+variable "api_lambda_memory_size" {
+  description = "Memory allocated to the API Lambda, in MB."
+  type        = number
+  default     = 512
+}
+
+variable "secret_recovery_window_days" {
+  description = "Recovery window for the API key secret on deletion (0 deletes immediately)."
+  type        = number
+  default     = 7
+}

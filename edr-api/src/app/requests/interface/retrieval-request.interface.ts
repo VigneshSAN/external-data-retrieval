@@ -18,4 +18,4 @@ export interface RetrievalRequest {
     }
 }
 
-export type RequestStatus = 'PENDING' | 'RUNNING' | 'SUCCESS' | 'FAILED';
+export type RequestStatus = 'PENDING' | 'RUNNING' | 'SUCCEEDED' | 'FAILED';

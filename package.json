@@ -45,6 +45,8 @@
     "edr-api-e2e"
   ],
   "dependencies": {
+    "@aws-sdk/client-secrets-manager": "^3.1189.0",
+    "@codegenie/serverless-express": "^5.0.0",
     "@nestjs/common": "^12.0.0",
     "@nestjs/config": "^12.1.1",
     "@nestjs/core": "^12.0.0",

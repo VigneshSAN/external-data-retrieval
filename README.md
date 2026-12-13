@@ -11,7 +11,9 @@ resources; the mock provider does not contact a real automotive data service.
 
 ```mermaid
 flowchart LR
-    C[Bruno or HTTP client] -->|POST / status / result| API[NestJS API]
+    C[Bruno or HTTP client] -->|POST / status / result| GW[API Gateway HTTP API<br/>throttled, access logs]
+    GW --> API[edr-api Lambda<br/>NestJS]
+    API -->|Read API key| SM[(Secrets Manager)]
     API -->|Create and read requests| DB[(DynamoDB: edr-requests)]
     API -->|Start execution| SF[Step Functions: edr-retrieval-workflow]
     SF -->|Invoke| V[edr-request-validation]
@@ -48,11 +50,11 @@ sequenceDiagram
                 SF->>W: UPDATE_ATTEMPTS
                 W->>DB: Persist attempt count
                 SF->>P: Retrieve mock data
-                P-->>SF: SUCCESS, RETRYABLE, or FAILED
+                P-->>SF: SUCCEEDED, RETRYABLE, or FAILED
             end
             alt Provider succeeded
                 SF->>W: NORMALIZE, STORE_RESULT, MARK_SUCCESS
-                W->>DB: Store result and SUCCESS
+                W->>DB: Store result and SUCCEEDED
             else Provider failed or retries exhausted
                 SF->>W: MARK_FAILED
                 W->>DB: Store FAILED and error details
@@ -81,6 +83,9 @@ workflow support Lambda being able to update DynamoDB; see
 
 | Resource | Responsibility |
 | --- | --- |
+| API Gateway HTTP API `edr-api` | Public entry point for `POST /requests`, `GET /requests/{requestId}` and `GET /requests/{requestId}/result`. Stage-level throttling (`api_throttle_rate_limit`, `api_throttle_burst_limit`) returns HTTP `429` above the limit; access logs go to CloudWatch. |
+| Lambda `edr-api` | Runs the NestJS app (validation, API-key check, DynamoDB, `StartExecution`). Its role can read/write only the requests table, start only the retrieval state machine, and read only the API-key secret. |
+| Secrets Manager `<prefix>/api-key` | Holds the API key. Terraform creates the secret but not its value (see [Secrets](#secrets)). |
 | DynamoDB `edr-requests` | Stores requests keyed by `requestId`, including status, attempt count, normalized result, and error. The Terraform table uses on-demand billing. |
 | Step Functions `edr-retrieval-workflow` | Orchestrates Lambda calls, choices, retries, and terminal workflow outcomes. |
 | Lambda `edr-request-validation` | Validates service, operation, and parameters; rejects whitespace-only vehicle IDs. |
@@ -121,52 +126,64 @@ variables. Supply values privately; do not commit the file or print secrets.
 
 | Variable | Used by | Purpose |
 | --- | --- | --- |
-| `EDR_API_KEY` | API | Required key for creating requests; send it in `x-api-key`. |
-| `EDR_REQUESTS_TABLE` | API and Workflow Support Lambda | DynamoDB table name. Terraform sets it for the Lambda and outputs it for the API. |
-| `EDR_STATE_MACHINE_ARN` | API | State machine ARN used to start executions; available as a Terraform output. |
+| `EDR_API_KEY` | Local API only | Key required to create requests; send it in `x-api-key`. In AWS the API Lambda loads it from Secrets Manager instead. |
+| `EDR_API_KEY_SECRET_ARN` | API Lambda | Secret that holds the API key; when set, the key is read at cold start and kept only in memory. Set by Terraform. |
+| `EDR_REQUESTS_TABLE` | API and Workflow Support Lambda | DynamoDB table name. Terraform sets it on both Lambdas. |
+| `EDR_STATE_MACHINE_ARN` | API | State machine ARN used to start executions. Terraform sets it on the API Lambda. |
 | `AWS_REGION` | Local API | AWS region for the SDK clients. Supply credentials through the AWS SDK's normal credential chain. |
-| `PORT` | API | Optional listening port; defaults to `3000`. |
+| `PORT` | Local API | Optional listening port; defaults to `3000`. |
 
 Keep the API key and AWS credentials out of source control. The API key is not
-passed to the workflow. For the verified deployment set `AWS_REGION` to
-`ap-southeast-2` and `EDR_REQUESTS_TABLE` to `edr-requests`; obtain
-`EDR_STATE_MACHINE_ARN` from the Terraform output rather than constructing an
-account-specific ARN. Set `EDR_API_KEY` privately and provide credentials through
-the AWS SDK default credential provider chain, such as a supported AWS profile
-or an appropriately configured runtime role.
+passed to the workflow.
 
 ### Deployment boundary and API permissions
 
-The NestJS API runs locally with the `nx serve` command above. Terraform
-provisions the AWS table, workflow, and Lambdas separately; it does **not**
-deploy the NestJS API. After provisioning, set `EDR_REQUESTS_TABLE` and
-`EDR_STATE_MACHINE_ARN` in the API environment to the Terraform outputs
-`requests_table_name` and `retrieval_state_machine_arn`, respectively. Set
-`AWS_REGION` to the resources' region.
+Terraform deploys the whole stack, including the API: an API Gateway HTTP API
+forwards to the `edr-api` Lambda, which runs the same NestJS code. After
+`terraform apply`, call the URL in the `api_endpoint` output; routes are
+`/requests` (no `/api` prefix on API Gateway).
 
-The local API needs AWS credentials from the SDK credential chain with these
-permissions, scoped to the corresponding resources:
+For local development, `nx serve` still runs the NestJS app on
+`http://localhost:3000/api`. It needs `EDR_REQUESTS_TABLE`,
+`EDR_STATE_MACHINE_ARN`, `AWS_REGION`, `EDR_API_KEY`, and AWS credentials from
+the SDK credential chain with:
 
 - `dynamodb:GetItem`, `dynamodb:PutItem`, and `dynamodb:UpdateItem` on the
   requests table.
 - `states:StartExecution` on the retrieval state machine.
 
-Terraform creates an API execution role with these permissions and outputs its
-ARN as `api_lambda_execution_role_arn`. That role trusts the Lambda service;
-it is not automatically used by the local API. Use a local AWS identity with
-equivalent permissions, or configure an appropriate trusted role for the
-chosen API hosting environment. Terraform does not configure an API host.
+The deployed API Lambda role has exactly these permissions plus
+`secretsmanager:GetSecretValue` on the single API-key secret.
+
+### Secrets
+
+Terraform creates the secret `<name_prefix>/api-key` but deliberately **not** its
+value, so the key never appears in source control, tfvars, or Terraform state.
+Set it once per environment after the first apply:
+
+```sh
+aws secretsmanager put-secret-value \
+  --secret-id edr/api-key \
+  --secret-string "$(openssl rand -hex 32)"
+```
+
+The API Lambda reads the secret on cold start; to rotate, put a new value and
+let the Lambda restart (for example by redeploying it). The value is never logged.
 
 ## API
 
 The supported service is `automotive-data-center`; operations are
-`get-vehicle-status`, `get-service-history`, and `get-recall-data`. The API
-applies the NestJS throttler's default client tracking with a limit of 10
-requests per 60 seconds.
+`get-vehicle-status`, `get-service-history`, and `get-recall-data`. In AWS,
+platform rate limiting is applied by API Gateway stage throttling (defaults: 10
+requests per second, burst 20, configurable via `api_throttle_rate_limit` and
+`api_throttle_burst_limit`); excess requests receive HTTP `429`. The
+application itself has no in-process throttler because it is not shared across
+Lambda instances. Paths below use the local `/api` prefix; on API Gateway omit
+`/api` (for example `POST $API_ENDPOINT/requests`).
 
 | Method and path | Purpose | API key checked? |
 | --- | --- | --- |
-| `GET /api` | Return the application greeting. It is not a dependency health check. | No |
+| `GET /api` | Local only: application greeting; not routed by API Gateway. | No |
 | `POST /api/requests` | Validate and accept a new asynchronous request. | Yes |
 | `GET /api/requests/:requestId` | Read request status, attempts, and available result or error. | No |
 | `GET /api/requests/:requestId/result` | Return the normalized result once the request is successful. | No |
@@ -237,7 +254,7 @@ Example response (`200 OK`):
 ```
 
 Completed records may also contain `completedAt` and either `result` or
-`error`. Status transitions are `PENDING` to `RUNNING` to `SUCCESS` or `FAILED`;
+`error`. Status transitions are `PENDING` to `RUNNING` to `SUCCEEDED` or `FAILED`;
 startup errors can instead transition directly from `PENDING` to `FAILED`.
 An unknown ID returns `404`; storage read failures return `503`.
 
@@ -264,7 +281,7 @@ Example response after success (`200 OK`):
 ```
 
 The result endpoint returns `404` for an unknown ID and `409` if the request
-is not `SUCCESS`, including when the request has failed. For example:
+is not `SUCCEEDED`, including when the request has failed. For example:
 
 ```json
 {
@@ -290,7 +307,7 @@ in Bruno against `http://localhost:3000/api` (or your API host):
    returned `requestId` from the `202` response.
 3. Create a `GET` request to `/requests/<requestId>` and poll the returned ID,
    respecting the API's throttling limit.
-4. Once the status is `SUCCESS`, send `GET /requests/<requestId>/result` and
+4. Once the status is `SUCCEEDED`, send `GET /requests/<requestId>/result` and
    verify the normalized `data`, `retrievedAt`, and `source`. A request that
    is still processing or has failed returns `409` at this endpoint.
 5. To exercise retries, repeat the POST with `vehicleId` set to `vehicle-429`
@@ -320,7 +337,7 @@ The [ASL definition](edr-api/infrastructure/step-functions/retrieval-workflow.as
 initializes an attempt counter, invokes validation and authorization, and
 then invokes the provider. On success, Workflow Support normalizes to
 `{ data, retrievedAt, source: 'automotive-data-center' }`, stores the result,
-and marks the record `SUCCESS`. The workflow marks the request `RUNNING` before
+and marks the record `SUCCEEDED`. The workflow marks the request `RUNNING` before
 validation and persists the attempt number immediately before each provider
 invocation. Failures are sent to Workflow Support to mark the record `FAILED`
 with available error details.
@@ -333,7 +350,7 @@ with available error details.
 | `UpdateAttempts`, `InvokeProvider`, `EvaluateProviderResponse` | Persist the current attempt, invoke the provider, and route success, retry, or failure. |
 | `CheckRetryLimit`, `CheckExhaustedErrorType`, `SetRateLimitExhaustedError`, `SetRetriesExhaustedError` | Enforce the attempt limit and select a `429` or `503` terminal error. |
 | `CheckRetryAfter`, `SetRetryAfterDelay`, `CheckBackoffAttempt`, `SetFirstBackoff`, `SetSecondBackoff`, `WaitBeforeRetry` | Select a provider delay or backoff, increment the counter, wait, and return to `UpdateAttempts`. |
-| `NormalizeResult`, `StoreResult`, `MarkSuccess` | Normalize and persist the result, then set `SUCCESS`. |
+| `NormalizeResult`, `StoreResult`, `MarkSuccess` | Normalize and persist the result, then set `SUCCEEDED`. |
 | `MarkFailed`, `WorkflowFailed`, `FailureHandlerFailed` | Record an error, fail the workflow, or report failure to write the terminal status. |
 
 Choice states guard against missing response outcomes. Lambda task errors that
@@ -369,13 +386,13 @@ From the repository root:
 
 ```sh
 npx nx build @external-data-retrieval/edr-api --skip-nx-cache --output-style=static
-npx nx run-many -t build-provider-lambda build-request-validation-lambda build-authorization-lambda build-workflow-support-lambda --projects=@external-data-retrieval/edr-api --parallel=2 --skip-nx-cache --output-style=static
+npx nx run-many -t build-api-lambda build-provider-lambda build-request-validation-lambda build-authorization-lambda build-workflow-support-lambda --projects=@external-data-retrieval/edr-api --parallel=2 --skip-nx-cache --output-style=static
 npx nx run @external-data-retrieval/edr-api:test --skip-nx-cache --runInBand --output-style=static
 npx tsc --noEmit -p edr-api/tsconfig.app.json
 ./node_modules/.bin/asl-validator --json-path edr-api/infrastructure/step-functions/retrieval-workflow.asl.json --no-arn-check
 ```
 
-The four complete Lambda build outputs are in `dist/provider-lambda`,
+The five complete Lambda build outputs are in `dist/api-lambda`, `dist/provider-lambda`,
 `dist/request-validation-lambda`, `dist/authorization-lambda`, and
 `dist/workflow-support-lambda`. Terraform archives each entire output directory.
 
@@ -387,7 +404,7 @@ by this documentation update:
 
 | Scenario | Recorded outcome |
 | --- | --- |
-| Valid `get-vehicle-status` request | HTTP `202`; execution completed `SUCCESS` with one provider attempt; result endpoint returned HTTP `200` and normalized mock vehicle data. |
+| Valid `get-vehicle-status` request | HTTP `202`; execution completed `SUCCEEDED` with one provider attempt; result endpoint returned HTTP `200` and normalized mock vehicle data. |
 | `vehicle-429` rate limit | Three total provider attempts; request `FAILED` with error code `429`; result endpoint returned HTTP `409`. |
 | Automated API and Lambda Jest suite | 9 suites and 81 tests passed at the time of the fix, including mocked persistence, startup, status, result, authorization, and provider error cases. |
 | Build and definition checks | API and four Lambda builds, TypeScript checks, and local/AWS ASL validation passed during the fix. |
@@ -399,7 +416,7 @@ an AWS deployment.
 
 ## Terraform
 
-Build all four Lambda bundles first using the command above. To initialize and
+Build all five Lambda bundles first using the command above. To format-check and
 validate without configuring a backend or AWS credentials:
 
 ```sh
@@ -409,28 +426,69 @@ terraform init -backend=false
 terraform validate
 ```
 
+### Environments
+
+Each environment is one tfvars file in
+[envs/](edr-api/infrastructure/terraform/envs): `dev.tfvars` and `prod.tfvars`
+(throttling, log retention, secret recovery window, region, and `name_prefix`).
+`name_prefix` is part of every resource name (for example `edr` vs `edr-prod`),
+so environments can coexist in one account. To add an environment such as
+`staging`, copy a tfvars file, set a unique `name_prefix` and `environment`, and
+use a separate state: either a separate working directory/workspace
+(`terraform workspace new staging`) or a distinct remote-backend key.
+
 For an intended AWS deployment, configure AWS credentials and permissions, then
-initialize normally, review a plan, and apply it explicitly. The commands below
-use the verified region; `aws_region` is required. Review the optional
-configuration variables in [variables.tf](edr-api/infrastructure/terraform/variables.tf).
-Applying creates or changes AWS resources and may incur charges.
+initialize normally, review a plan, and apply it explicitly. Applying creates or
+changes AWS resources and may incur charges.
 
 ```sh
 terraform init
-terraform plan -var='aws_region=ap-southeast-2'
-terraform apply -var='aws_region=ap-southeast-2'
-terraform output
+terraform plan  -var-file=envs/dev.tfvars -out=dev.tfplan
+terraform apply dev.tfplan
+terraform output api_endpoint
 ```
 
-Terraform provisions the DynamoDB table, four workflow Lambdas, their log
-groups and roles, and the state machine. Its outputs include the table name,
-state machine ARN, API environment map, workflow Lambda ARNs, and an API
-Lambda execution role. Configure the API's environment from the
-`requests_table_name` and `retrieval_state_machine_arn` outputs (or
-`api_lambda_environment`) and provide suitable DynamoDB and Step Functions
-permissions to wherever the API runs.
+`*.tfplan`, `tfplan`, and state files are git-ignored; saved plans and state can
+contain sensitive information.
 
-After changing the workflow or a Lambda, rebuild the Lambda bundles, review and
+A reviewed `terraform plan` for `dev` (run with mock credentials and no refresh,
+so it shows a clean create) lists 35 resources to add: the API Gateway API,
+integration, three routes, stage and Lambda permission; the API and four
+workflow Lambdas with roles, per-function log policies and log groups; the
+DynamoDB table; the state machine with its log group and roles; and the secret.
+
+### Rollback
+
+Lambda code and the state machine definition are versioned by Terraform. To roll
+back, check out the previous commit, rebuild the bundles, and apply a new plan;
+`terraform plan` shows the diff first. The DynamoDB table is not replaced by
+these changes, so request records survive a rollback.
+
+### Design decisions and trade-offs
+
+- **API Gateway HTTP API + one NestJS Lambda.** Reuses the existing validation,
+  DTOs and API-key check; HTTP APIs are cheaper and simpler than REST APIs.
+  Trade-off: stage-level throttling is global, not per client (per-client limits
+  need REST API usage plans); cold starts of a NestJS bundle add latency.
+- **Step Functions for orchestration.** Makes retries, waits, and the
+  retryable/permanent split visible and auditable; waits cost no compute.
+- **DynamoDB result store.** Key-value access by `requestId`; on-demand billing.
+  Trade-off: no TTL or history yet.
+- **Secrets Manager for the API key.** Terraform creates the secret but not the
+  value, so it never enters state or tfvars. Trade-off: a manual
+  `put-secret-value` step per environment, documented above.
+- **No VPC.** Every component is a managed AWS service reached over AWS
+  endpoints, and the mock provider calls nothing private, so a VPC would add NAT
+  cost and cold-start latency without isolating anything. A real provider behind
+  a private network would justify placing the provider Lambda in a VPC with a
+  security group limiting egress.
+- **Least privilege.** One role per Lambda scoped to its own log group; only
+  workflow-support writes the table; the API role is limited to the table, the
+  one state machine, and the one secret; the Step Functions role can invoke only
+  the four workflow Lambdas. CloudWatch Logs delivery actions for Step Functions
+  require `Resource: "*"` (AWS does not support scoping them).
+- **Shared API key.** Simple, but not per-user authorization; GET endpoints are
+  unauthenticated (see Known limitations). the workflow or a Lambda, rebuild the Lambda bundles, review and
 apply a fresh Terraform plan, and restart or redeploy the API. Updating source
 files alone does not update the deployed state machine or Lambda code. Previously
 failed executions and their request records are not automatically repaired;
@@ -442,12 +500,13 @@ submit a new request after deployment or reconcile old records separately.
 | --- | --- |
 | `400 Bad Request` | Check the DTO: supported service and operation, required `parameters.vehicleId`, correct types, and no unknown fields. Whitespace-only IDs are rejected later by workflow validation. |
 | `401 Unauthorized` | Ensure the POST has the `x-api-key` header and that its value matches the privately configured `EDR_API_KEY`. The workflow authorization Lambda does not check this key. |
-| `429 Too Many Requests` from the API | Reduce polling frequency and allow the 60-second throttling window to pass. This is separate from the mock provider's `429` scenario. |
+| `429 Too Many Requests` from the API | API Gateway throttling was exceeded; reduce request rate or raise `api_throttle_rate_limit`/`api_throttle_burst_limit` and re-apply. Check the API access log group `/aws/apigateway/<prefix>-api`. This is separate from the mock provider's `429` scenario. |
+| `401` after deployment | The `<prefix>/api-key` secret has no value yet, or the Lambda has not restarted since it changed; see [Secrets](#secrets). Check the `<prefix>-api` Lambda logs for a Secrets Manager error. |
 | `503` on POST or GET | Check the API logs for the request ID and AWS error. Verify region, SDK credentials, table name, state machine ARN, network access, and the API identity's DynamoDB and Step Functions permissions. |
 | `500` after workflow startup fails | The API could not persist the failure status. Check DynamoDB access and logs; the item may need reconciliation. |
 | `PENDING` or `RUNNING` does not finish | Inspect the Step Functions execution history and workflow-support Lambda logs in CloudWatch; verify Lambda deployment, invocation permissions, table environment, and `dynamodb:UpdateItem`. Uncatchable execution errors or a failed failure handler can leave a nonterminal item. |
 | `States.Runtime` or missing authorization outcome | Inspect the execution's Lambda response and deployed bundle/version. The authorization handler must be async; guarded choice states route missing outcomes to failure handling. Rebuild and redeploy if the deployed code or definition is stale. |
-| `409` from the result endpoint | Check the status endpoint. The result is available only for `SUCCESS`; inspect the record's `error` for `FAILED`. |
+| `409` from the result endpoint | Check the status endpoint. The result is available only for `SUCCEEDED`; inspect the record's `error` for `FAILED`. |
 | Terraform reports no valid credential source | Configure a credential provider supported by the Terraform AWS provider; a credential source usable by the AWS CLI is not necessarily supported by every SDK/provider version. Do not copy credentials into source or state files. |
 
 Previously stuck requests are not automatically replayed or corrected after a
@@ -477,9 +536,11 @@ new request or reconcile an existing record.
 ## Known limitations
 
 - End-to-end behavior depends on deploying the current API, Lambdas and workflow.
-- Terraform does **not** deploy the NestJS API. The repository currently has a
-  server bootstrap, not a Lambda-compatible API handler; an API hosting and
-  integration setup is required separately. The Terraform API role trusts Lambda.
+- The API Lambda and API Gateway wiring are defined in Terraform and verified
+  here only by `terraform validate`, an offline `plan`, and a local invocation of
+  the built bundle with API Gateway-style events; no apply was run for this
+  change, so deployed behavior must be confirmed after `terraform apply`.
+- API Gateway throttling is per stage, not per client.
 - The provider is a deterministic mock, not an external automotive service.
 - The GET request and result endpoints do not authenticate callers, and the
   API uses a shared key rather than per-user authorization for POST.

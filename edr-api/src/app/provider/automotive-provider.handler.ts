@@ -36,7 +36,7 @@ export async function handler(
 
   try {
     const data = await provider.retrieveData(input.operation, input.vehicleId, controller.signal);
-    return { outcome: 'SUCCESS', data };
+    return { outcome: 'SUCCEEDED', data };
   } catch (error) {
     if (!(error instanceof ProviderError)) {
       throw error;

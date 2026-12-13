@@ -104,7 +104,7 @@ export class DynamoDBStorageService {
         },
         ExpressionAttributeValues: {
           ':completedAt': completedAt,
-          ':status': 'SUCCESS',
+          ':status': 'SUCCEEDED',
         },
       }),
     );
