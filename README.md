@@ -6,8 +6,10 @@ authorizes, and retrieves data from a mock provider. A shared Workflow Support
 Lambda normalizes the response and persists the result and final status.
 
 The verified deployment uses `ap-southeast-2` and the default Terraform name
-prefix `edr`. The API was run separately from the Terraform-managed AWS
-resources; the mock provider does not contact a real automotive data service.
+prefix `edr`. Terraform provisions the whole stack: API Gateway and the API
+Lambda in front, the workflow, its Lambdas, DynamoDB, the secret and IAM. The
+API can also run locally with `nx serve`. The mock provider does not contact a
+real automotive data service.
 
 ```mermaid
 flowchart LR
@@ -28,18 +30,22 @@ flowchart LR
 ```mermaid
 sequenceDiagram
     actor Client
-    participant API as NestJS API
+    participant GW as API Gateway
+    participant API as NestJS API (Lambda)
     participant DB as DynamoDB
     participant SF as Step Functions
     participant W as Workflow Support Lambda
     participant V as Validation Lambda
     participant A as Authorization Lambda
     participant P as Provider Lambda
-    Client->>API: POST request with x-api-key
-    API->>API: Validate DTO and API key
+    Client->>GW: POST /requests with x-api-key
+    GW->>GW: Stage throttling (429 above the limit)
+    GW->>API: Proxy request
+    API->>API: Validate DTO and API key (key loaded from Secrets Manager at cold start)
     API->>DB: Store PENDING request, attempts 0
     API->>SF: Start execution with requestId and request data
-    API-->>Client: 202 Accepted with requestId
+    API-->>GW: 202 Accepted with requestId
+    GW-->>Client: 202 Accepted with requestId
     SF->>W: MARK_RUNNING
     W->>DB: Set RUNNING
     SF->>V: Validate request
@@ -49,8 +55,9 @@ sequenceDiagram
             loop Up to three provider attempts
                 SF->>W: UPDATE_ATTEMPTS
                 W->>DB: Persist attempt count
-                SF->>P: Retrieve mock data
+                SF->>P: Retrieve mock data (20 s task timeout)
                 P-->>SF: SUCCEEDED, RETRYABLE, or FAILED
+                Note over SF: RETRYABLE: wait (Retry-After, else 1 s then 2 s) and retry
             end
             alt Provider succeeded
                 SF->>W: NORMALIZE, STORE_RESULT, MARK_SUCCESS
@@ -67,9 +74,10 @@ sequenceDiagram
         SF->>W: MARK_FAILED
         W->>DB: Store FAILED and error details
     end
-    Client->>API: GET request status or result
+    Client->>GW: GET /requests/{id} or /requests/{id}/result
+    GW->>API: Proxy request
     API->>DB: Read request
-    API-->>Client: Status, result, or error
+    API-->>Client: Status, result (only when SUCCEEDED, otherwise 409), or error
 ```
 
 The workflow can start or even finish before the client receives `202`; the
@@ -430,7 +438,8 @@ by this documentation update:
 | --- | --- |
 | Valid `get-vehicle-status` request | HTTP `202`; execution completed `SUCCEEDED` with one provider attempt; result endpoint returned HTTP `200` and normalized mock vehicle data. |
 | `vehicle-429` rate limit | Three total provider attempts; request `FAILED` with error code `429`; result endpoint returned HTTP `409`. |
-| Automated API and Lambda Jest suite | 9 suites and 81 tests passed at the time of the fix, including mocked persistence, startup, status, result, authorization, and provider error cases. |
+| Automated Jest suite | 11 suites and 94 tests pass, including mocked persistence, startup, status, result, authorization, provider error cases, and `workflow-paths.spec.ts`, which runs the real ASL definition through a small in-test interpreter for the success, invalid, unauthorized, 5xx backoff, 429 Retry-After, retry exhaustion, timeout, permanent failure and store-failure paths. |
+| Deployed API via Bruno | After `terraform apply`, submit, status and result calls against the API Gateway endpoint succeeded; see [Test with Bruno](#test-with-bruno). |
 | Build and definition checks | API and four Lambda builds, TypeScript checks, and local/AWS ASL validation passed during the fix. |
 
 The repository's separate end-to-end Jest test currently checks only `GET /api`;
