@@ -296,22 +296,46 @@ API key.
 
 ### Test with Bruno
 
-No Bruno collection is committed to this repository. Create requests manually
-in Bruno against `http://localhost:3000/api` (or your API host):
+No Bruno collection is committed to this repository, so the API key is never
+stored in source control. Create the requests manually and verify the deployed
+API (this flow was verified end to end against the AWS deployment).
 
-1. Create a `POST` request to `/requests`. Add `Content-Type: application/json`
-   and `x-api-key` headers. Set the key privately in Bruno; do not save it in a
-   shared collection or commit it.
-2. Set the JSON body to the same `service`, `operation`, and `parameters`
-   shown in [Create a request](#create-a-request), then send it. Record the
-   returned `requestId` from the `202` response.
-3. Create a `GET` request to `/requests/<requestId>` and poll the returned ID,
-   respecting the API's throttling limit.
-4. Once the status is `SUCCEEDED`, send `GET /requests/<requestId>/result` and
-   verify the normalized `data`, `retrievedAt`, and `source`. A request that
-   is still processing or has failed returns `409` at this endpoint.
-5. To exercise retries, repeat the POST with `vehicleId` set to `vehicle-429`
-   and poll until `FAILED`; see [Mock provider scenarios](#mock-provider-scenarios).
+**Environment.** Create a Bruno environment with:
+
+| Variable | Value |
+| --- | --- |
+| `baseUrl` | Deployed: the `api_endpoint` Terraform output, with no stage path and no `/api` prefix. Local `nx serve`: `http://localhost:3000/api`. |
+| `apiKey` | The value stored in Secrets Manager (mark it as a secret variable). |
+
+Get the endpoint with `terraform output -raw api_endpoint`.
+
+**Requests.** Add `x-api-key: {{apiKey}}` to every request.
+
+| # | Request | Expected |
+| --- | --- | --- |
+| 1 | `POST {{baseUrl}}/requests` with `Content-Type: application/json` and the body from [Create a request](#create-a-request). Add a post-response variable `requestId` = `res.body.requestId`. | `202`, `status: PENDING` |
+| 2 | `GET {{baseUrl}}/requests/{{requestId}}` (repeat until it finishes) | `PENDING`/`RUNNING`, then `SUCCEEDED` |
+| 3 | `GET {{baseUrl}}/requests/{{requestId}}/result` | `200` with normalized `data`, `retrievedAt`, `source`. `409` while the request is unfinished or failed. |
+
+**Failure and edge cases to run.**
+
+| Case | How | Expected |
+| --- | --- | --- |
+| Missing or wrong key | Remove or change `x-api-key` on the POST | `401` |
+| Malformed body | POST `{}` | `400` with validation messages |
+| Provider validation failure | `vehicleId: vehicle-invalid` | Status `FAILED`, no retry |
+| Provider authorization failure | `vehicleId: vehicle-unauthorized` | Status `FAILED`, no retry |
+| Rate limit | `vehicleId: vehicle-429` | Retries with the provider's retry-after delay, then `FAILED` with a rate-limit error |
+| Server error | `vehicleId: vehicle-500` | Retries with backoff, then `FAILED` |
+| Timeout | `vehicleId: vehicle-timeout` | Retryable timeout, then `FAILED` |
+| Result too early | Call `/result` right after the POST | `409` |
+
+See [Mock provider scenarios](#mock-provider-scenarios) for how each vehicle ID
+behaves. A `{"message":"Not Found"}` body means API Gateway matched no route:
+check the path (no `/api` prefix on the deployed API), the method and the
+`baseUrl` variable. To see why a request failed, open its Step Functions
+execution and the CloudWatch log groups described in
+[Troubleshooting](#troubleshooting).
 
 ## Mock provider scenarios
 
