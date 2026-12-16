@@ -149,7 +149,8 @@ passed to the workflow.
 Terraform deploys the whole stack, including the API: an API Gateway HTTP API
 forwards to the `edr-api` Lambda, which runs the same NestJS code. After
 `terraform apply`, call the URL in the `api_endpoint` output; routes are
-`/requests` (no `/api` prefix on API Gateway).
+`/requests` (no `/api` prefix on API Gateway). The deployed API endpoint is
+`https://3heiqtxty7.execute-api.ap-southeast-2.amazonaws.com`.
 
 For local development, `nx serve` still runs the NestJS app on
 `http://localhost:3000/api`. It needs `EDR_REQUESTS_TABLE`,
@@ -312,7 +313,7 @@ API (this flow was verified end to end against the AWS deployment).
 
 | Variable | Value |
 | --- | --- |
-| `baseUrl` | Deployed: the `api_endpoint` Terraform output, with no stage path and no `/api` prefix. Local `nx serve`: `http://localhost:3000/api`. |
+| `baseUrl` | Deployed: `https://3heiqtxty7.execute-api.ap-southeast-2.amazonaws.com`, or the `api_endpoint` Terraform output if it differs. Local `nx serve`: `http://localhost:3000/api`. |
 | `apiKey` | The value stored in Secrets Manager (mark it as a secret variable). |
 
 Get the endpoint with `terraform output -raw api_endpoint`.
